@@ -336,9 +336,9 @@ async def _do_install(
                 registry.delete(model_id)
             except SwapctlError:
                 pass
-        if dir_created and not registry_written:
-            shutil.rmtree(model_dir, ignore_errors=True)
-        _set(job_id, status="error", error=message)
+        # Keep downloaded data: a re-run of the same install resumes from the
+        # finished parts instead of starting a 100 GB download from zero.
+        _set(job_id, status="error", error=message + " (partial download kept; re-run the install to resume)")
     finally:
         if poll_task is not None:
             poll_task.cancel()

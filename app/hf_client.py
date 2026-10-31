@@ -453,6 +453,14 @@ def _download_throttled(
     if dest_path.exists() and dest_path.stat().st_size > 0:
         return dest_path
 
+    # Big files: parallel bounded ranges. One HF connection here stalls for
+    # minutes or breaks mid-file (IncompleteRead), while fresh connections are
+    # usually fast; a 100 GB shard on a single stream rarely survived.
+    if get_dl_speed_limit() == 0:
+        total = _remote_size(url, headers)
+        if total and total >= _PARALLEL_MIN_BYTES:
+            return _download_parallel(url, headers, dest_path, total, cancel_check)
+
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".incomplete")
 
     resume_pos = 0
@@ -501,6 +509,98 @@ def _download_throttled(
                 window_start = time.monotonic()
                 window_bytes = 0
     tmp_path.rename(dest_path)
+    return dest_path
+
+
+_PARALLEL_MIN_BYTES = 512 * 1024 * 1024
+_PART_BYTES = 64 * 1024 * 1024
+_PART_WORKERS = 6
+_PART_MIN_RATE = 1_500_000  # bytes/s; a slower connection is dropped and the part retried
+_PART_STALL_S = 25.0
+_PART_ATTEMPTS = 60
+
+
+def _remote_size(url: str, headers: dict) -> int | None:
+    """Total size from a 1-byte ranged GET (Content-Range: bytes 0-0/TOTAL)."""
+    import requests
+
+    try:
+        r = requests.get(url, headers={**headers, "Range": "bytes=0-0"}, timeout=30, allow_redirects=True)
+        r.close()
+        cr = r.headers.get("Content-Range", "")
+        if r.status_code == 206 and "/" in cr:
+            return int(cr.rsplit("/", 1)[1])
+    except (requests.RequestException, ValueError):
+        return None
+    return None
+
+
+def _fetch_part(url: str, headers: dict, part: Path, start: int, end: int,
+                cancel_check: Callable[[], str | None] | None) -> None:
+    """Fetch bytes [start, end] into `part`, retrying with fresh connections until its size is exact."""
+    import time
+    import requests
+
+    need = end - start + 1
+    for attempt in range(_PART_ATTEMPTS):
+        if part.exists() and part.stat().st_size == need:
+            return
+        tmp = part.with_suffix(".tmp")
+        try:
+            with requests.get(url, headers={**headers, "Range": f"bytes={start}-{end}"}, stream=True,
+                              timeout=(15, _PART_STALL_S), allow_redirects=True) as r:
+                r.raise_for_status()
+                t0 = time.monotonic(); got = 0
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if cancel_check is not None and cancel_check():
+                            raise DownloadCancelled(cancel_check())
+                        f.write(chunk); got += len(chunk)
+                        el = time.monotonic() - t0
+                        if el > _PART_STALL_S and got / el < _PART_MIN_RATE:
+                            raise requests.ConnectionError("part too slow, retrying on a fresh connection")
+            if tmp.stat().st_size == need:
+                tmp.replace(part)
+                return
+        except DownloadCancelled:
+            raise
+        except (requests.RequestException, OSError):
+            pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        time.sleep(min(5 + attempt * 3, 60))
+    raise DownloadError(f"part {part.name} failed after {_PART_ATTEMPTS} attempts")
+
+
+def _download_parallel(url: str, headers: dict, dest_path: Path, total: int,
+                       cancel_check: Callable[[], str | None] | None) -> Path:
+    """Resumable parallel download: parts live in .parts-<name>/ until all are complete, then assemble."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    parts_dir = dest_path.parent / f".parts-{dest_path.name}"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    n = (total + _PART_BYTES - 1) // _PART_BYTES
+    jobs = [(parts_dir / f"{i:05d}", i * _PART_BYTES, min((i + 1) * _PART_BYTES, total) - 1) for i in range(n)]
+    with ThreadPoolExecutor(max_workers=_PART_WORKERS) as ex:
+        for fut in [ex.submit(_fetch_part, url, headers, p, a, b, cancel_check) for p, a, b in jobs]:
+            fut.result()
+    tmp_path = dest_path.with_suffix(dest_path.suffix + ".incomplete")
+    with open(tmp_path, "wb") as dst:
+        for p, _, _ in jobs:
+            with open(p, "rb") as src:
+                while True:
+                    b = src.read(8 << 20)
+                    if not b:
+                        break
+                    dst.write(b)
+    if tmp_path.stat().st_size != total:
+        raise DownloadError(f"assembled {dest_path.name}: {tmp_path.stat().st_size} != {total} bytes")
+    tmp_path.rename(dest_path)
+    for p, _, _ in jobs:
+        p.unlink(missing_ok=True)
+    parts_dir.rmdir()
     return dest_path
 
 
