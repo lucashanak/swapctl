@@ -14,7 +14,11 @@ from .config import settings
 
 
 def restart_swap() -> None:
-    """Restart the llama-swap systemd service. Raises on failure."""
+    """Apply a config change: wait for llama-swap's own reload when it runs with
+    -watch-config, otherwise restart the systemd service. Raises on failure."""
+    if settings.swap_watch_config:
+        _wait_for_reload()
+        return
     try:
         subprocess.run(
             ["systemctl", "restart", settings.swap_service],
@@ -29,6 +33,23 @@ def restart_swap() -> None:
         raise SwapctlError(f"systemctl restart timed out: {exc}") from exc
     except FileNotFoundError as exc:
         raise SwapctlError("systemctl not available on this host") from exc
+
+
+
+def _wait_for_reload(timeout: float = 20.0) -> None:
+    """Give llama-swap time to notice the rewritten config, then require it to answer."""
+    import time
+
+    time.sleep(2.0)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"{settings.swap_endpoint}/v1/models", timeout=3.0).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(1.0)
+    raise SwapctlError("llama-swap did not answer after a config reload")
 
 
 def is_swap_active() -> bool:

@@ -74,6 +74,9 @@ class Settings:
     swap_config_path: Path = field(default_factory=lambda: _env_path("SWAPCTL_CONFIG_PATH", "/etc/llama-swap/config.yaml"))
     registry_path: Path = field(default_factory=lambda: _env_path("SWAPCTL_REGISTRY_PATH", "/var/lib/swapctl/registry.json"))
     swap_service: str = field(default_factory=lambda: _env("SWAPCTL_SERVICE", "llama-swap"))
+    # llama-swap started with -watch-config reloads the config itself; restarting it would drop running models.
+    swap_watch_config: bool = field(
+        default_factory=lambda: _env("SWAPCTL_SWAP_WATCH_CONFIG", "0") not in ("0", "", "false", "False"))
     swap_endpoint: str = field(default_factory=lambda: _env("SWAPCTL_ENDPOINT", "http://127.0.0.1:8080"))
     port_base: int = field(default_factory=lambda: _env_int("SWAPCTL_PORT_BASE", 9100))
     ctx_default: int = field(default_factory=lambda: _env_int("SWAPCTL_CTX_DEFAULT", 65536))

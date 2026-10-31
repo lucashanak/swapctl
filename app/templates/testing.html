@@ -994,7 +994,7 @@ function sortTestTable() {
 
 {% set tested_models = models | selectattr('intelligence') | list %}
 {% if tested_models %}
-<div class="mt-4 sm:mt-6 bg-slate-800 rounded-lg shadow overflow-x-auto" x-data="{ init() { colorizeColumns(this.$refs.rtbody, [{col:'rspd'},{col:'riq'},{col:'reff'},{col:'ragent'}]); } }">
+<div class="mt-4 sm:mt-6 bg-slate-800 rounded-lg shadow overflow-x-auto" x-data="{ init() { colorizeColumns(this.$refs.rtbody, [{col:'rtok', invert:true},{col:'riq'},{col:'reff'},{col:'ragent'}]); } }">
   <div class="px-3 sm:px-4 py-2 sm:py-3 border-b border-slate-700 flex items-center justify-between">
     <h2 class="font-semibold text-sm sm:text-base">Results Overview</h2>
     <span class="text-[10px] sm:text-xs text-slate-400">{{ tested_models | length }} tested</span>
@@ -1003,7 +1003,7 @@ function sortTestTable() {
     <thead class="text-left text-slate-400 text-[10px] uppercase bg-slate-900/50">
       <tr>
         <th class="px-2 py-2">Model</th>
-        <th class="px-2 py-2 text-center">t/s</th>
+        <th class="px-2 py-2 text-center" title="Average completion tokens per IQ answer, thinking included (fewer = faster to the answer)">Tok/ans</th>
         <th class="px-2 py-2 text-center">IQ time</th>
         <th class="px-2 py-2 text-center">IQ</th>
         <th class="px-2 py-2 text-center">Eff</th>
@@ -1019,7 +1019,7 @@ function sortTestTable() {
       {% set iq = m.intelligence %}
       {% set cats = iq.categories if iq.categories else {} %}
       <tr data-model="{{ m.model_id }}"
-          data-rspd="{{ m.best_speed }}"
+          data-rtok="{{ iq.avg_tokens or 0 }}"
           data-riq="{{ iq.score }}"
           data-reff="{{ m.effectivity or 0 }}"
           {% if m.agentic and m.agentic.score is not none %}data-ragent="{{ m.agentic.score }}"{% endif %}>
@@ -1033,8 +1033,8 @@ function sortTestTable() {
             <span class="text-[8px] px-0.5 rounded bg-amber-900/60 text-amber-300 hidden sm:inline">RK</span>
           {% endif %}
         </td>
-        <td class="px-2 py-1.5 text-center font-mono" data-color="rspd">
-          {% if m.best_speed %}{{ m.best_speed }}{% else %}—{% endif %}
+        <td class="px-2 py-1.5 text-center font-mono" data-color="rtok">
+          {% if iq.avg_tokens %}{{ iq.avg_tokens | round | int }}{% else %}—{% endif %}
         </td>
         <td class="px-2 py-1.5 text-center font-mono text-slate-400">
           {% if m.iq_duration %}{{ m.iq_duration }}s{% else %}—{% endif %}
