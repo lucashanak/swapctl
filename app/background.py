@@ -54,6 +54,10 @@ def _build_snapshot() -> dict[str, Any]:
     from . import registry, swap_config, system
     from .routers.views import _model_max_ctx, _model_tags  # reuse mtime+size cache
 
+    try:
+        swap_config.sync_registry_ctx()
+    except Exception as exc:  # never let a sync problem blank the snapshot
+        log.warning("ctx sync failed: %s", exc)
     records = registry.list_all()
     try:
         running = system.swap_running_models()

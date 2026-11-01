@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import logging
 import re
 import shutil
 import tempfile
@@ -501,7 +502,8 @@ def _purge_matrix_refs(data: dict, model_id: str) -> None:
             del sets[name]
 
 
-_CTX_RE = re.compile(r"(--ctx-size\s+)\d+")
+# llama.cpp spells it --ctx-size / -c, gufo --context.
+_CTX_RE = re.compile(r"((?:^|\s)(?:--ctx-size|--context|-c)\s+)\d+")
 
 
 def update_ctx_size(model_id: str, ctx_size: int, path: Path | None = None) -> None:
@@ -514,7 +516,7 @@ def update_ctx_size(model_id: str, ctx_size: int, path: Path | None = None) -> N
     cmd = block.get("cmd", "")
     new_cmd, n = _CTX_RE.subn(lambda m: f"{m.group(1)}{ctx_size}", cmd, count=1)
     if n == 0:
-        raise ConfigError(f"no --ctx-size flag in cmd for {model_id!r}")
+        raise ConfigError(f"no context flag (--ctx-size/--context/-c) in cmd for {model_id!r}")
     block["cmd"] = new_cmd
     save(data, path)
 
@@ -813,7 +815,50 @@ _KV_TYPE_FACTOR = {
 }
 _KV_DEFAULT_FACTOR = _KV_TYPE_FACTOR["f16"]
 
-_CTX_VAL_RE = re.compile(r"(?:--ctx-size|-c)\s+(\d+)")
+_CTX_VAL_RE = re.compile(r"(?:^|\s)(?:--ctx-size|--context|-c)\s+(\d+)")
+_CTX_CACHE: dict = {}
+
+
+def config_ctx_sizes(path: Path | None = None) -> dict[str, int]:
+    """model_id -> context size parsed from each llama-swap cmd (cached by mtime+size)."""
+    target = path or _path()
+    try:
+        st = target.stat()
+    except OSError:
+        return {}
+    key = (str(target), st.st_mtime_ns, st.st_size)
+    if _CTX_CACHE.get("key") == key:
+        return dict(_CTX_CACHE["val"])
+    out: dict[str, int] = {}
+    for mid, blk in (load(target).get("models") or {}).items():
+        m = _CTX_VAL_RE.search(str((blk or {}).get("cmd") or ""))
+        if m:
+            out[str(mid)] = int(m.group(1))
+    _CTX_CACHE.update(key=key, val=out)
+    return dict(out)
+
+
+def sync_registry_ctx(path: Path | None = None) -> list[str]:
+    """Make registry ctx_size follow config.yaml, the source of truth.
+
+    Deploy scripts edit config.yaml directly; without this the UI kept showing
+    the install-time context (e.g. 65536 for models serving 262144).
+    """
+    from dataclasses import replace
+
+    from . import registry
+
+    ctx = config_ctx_sizes(path)
+    changed: list[str] = []
+    for r in registry.list_all():
+        c = ctx.get(r.model_id)
+        if c and c != r.ctx_size:
+            registry.upsert(replace(r, ctx_size=c))
+            changed.append(r.model_id)
+    if changed:
+        logging.getLogger("swapctl.swap_config").info(
+            "registry ctx_size synced from config: %s", ", ".join(changed))
+    return changed
 _CACHE_K_VAL_RE = re.compile(r"(?:--cache-type-k|-ctk)\s+(\S+)")
 _CACHE_V_VAL_RE = re.compile(r"(?:--cache-type-v|-ctv)\s+(\S+)")
 

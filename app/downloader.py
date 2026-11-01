@@ -375,9 +375,22 @@ async def _do_update(job_id: str, model_id: str) -> None:
 
 
 def _release(model_id: str, job_id: str):
-    def _done(_task: asyncio.Task) -> None:
+    def _done(task: asyncio.Task) -> None:
         _ACTIVE_MODELS.discard(model_id)
         _TASKS.pop(job_id, None)
+        # task.cancel() raises CancelledError, which the job's own handlers do not
+        # catch, so a job cancelled while waiting for the install slot stayed
+        # "queued" forever. Close out any job still marked active.
+        job = _JOBS.get(job_id)
+        if job is not None and job.get("status") in ("running", "queued"):
+            signal = _CANCEL_FLAGS.pop(job_id, None)
+            if signal == "pause":
+                _set(job_id, status="interrupted", error="paused by user")
+            elif task.cancelled() or signal == "cancel":
+                _set(job_id, status="error", error="cancelled by user")
+            else:
+                exc = task.exception()
+                _set(job_id, status="error", error=str(exc) if exc else "job ended without a final status")
     return _done
 
 
