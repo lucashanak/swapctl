@@ -502,6 +502,8 @@
           <div class="inline-flex flex-wrap gap-0.5">
             <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"intelligence"}' hx-swap="none"
                     class="px-1.5 py-1 sm:py-0.5 rounded bg-violet-900 hover:bg-violet-800 text-violet-200 min-h-[28px] sm:min-h-0" title="Intelligence test">IQ</button>
+            <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"intelligence","reference_run":"latest","stop_on_diff":"true"}' hx-swap="none"
+                    class="px-1.5 py-1 sm:py-0.5 rounded bg-amber-900 hover:bg-amber-800 text-amber-200 min-h-[28px] sm:min-h-0" title="IQ run compared to the latest recorded run: stops at the first differing answer">IQ=</button>
             {% if m.intelligence and m.intelligence.details %}
             <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"intelligence","only_failed":"true"}' hx-swap="none"
                     class="px-1.5 py-1 sm:py-0.5 rounded bg-fuchsia-900 hover:bg-fuchsia-800 text-fuchsia-200 min-h-[28px] sm:min-h-0" title="Re-run only previously failed questions">IQ↻</button>
@@ -902,6 +904,8 @@
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-900 text-indigo-200 animate-pulse">running</span>
             {% elif j.status == 'error' %}
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-900 text-rose-200" title="{{ j.error }}">error</span>
+            {% elif j.status == 'diff' %}
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-900 text-amber-200" title="first difference at {{ (j.compare.first_diff or {}).id }}">diff</span>
             {% else %}
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">queued</span>
             {% endif %}
@@ -923,6 +927,12 @@
               </div>
             {% elif j.status == 'error' %}
               <span class="text-rose-400" title="{{ j.error }}">{{ (j.error or '')[:40] }}</span>
+            {% elif j.status == 'diff' and j.compare %}
+              <span class="text-amber-400">differs at {{ (j.compare.first_diff or {}).id }} vs {{ j.compare.reference_run }}</span>
+            {% endif %}
+            {% if j.status == 'done' and j.compare %}
+              <span class="text-[10px] {{ 'text-emerald-400' if j.compare.identical_to else 'text-amber-400' }}">
+                {{ j.compare.identical_count }} same / {{ j.compare.different_count }} differ vs {{ j.compare.reference_run }}</span>
             {% endif %}
           </td>
           <td class="px-2 py-1.5 text-right">

@@ -70,6 +70,12 @@ PYEOF' 2>/dev/null || true)"
     fi
 fi
 
+# The rsync below skips .git, so the node cannot ask git which commit it runs;
+# runlog records this file in every run header.
+{ git -C "${SCRIPT_DIR}" rev-parse HEAD 2>/dev/null | tr -d '\n'; \
+  [[ -n "$(git -C "${SCRIPT_DIR}" status --porcelain 2>/dev/null)" ]] && printf -- '-dirty'; \
+  true; } > "${SCRIPT_DIR}/app/GIT_COMMIT"
+
 echo "Syncing to ${SSH_TARGET}:/opt/swapctl/ ..."
 rsync -av --delete \
     --exclude '__pycache__' \

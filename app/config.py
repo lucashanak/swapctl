@@ -83,6 +83,8 @@ class Settings:
     # Questions per intelligence request. 1 disables batching. Only questions with a
     # short canonical answer are grouped; the rest still go one at a time.
     iq_batch_size: int = field(default_factory=lambda: _env_int("SWAPCTL_IQ_BATCH_SIZE", 1))
+    # Cap on the total size of /var/lib/swapctl/runs (bytes); 0 = keep everything.
+    run_log_max_bytes: int = field(default_factory=lambda: _env_int("SWAPCTL_RUNLOG_MAX_BYTES", 0))
     # Include the "sanity" tier — questions every model in the fleet answers
     # correctly, so they cost time without affecting any ranking. Off by default;
     # worth running occasionally to catch a regression in basic ability.

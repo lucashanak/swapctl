@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from . import SwapctlError
+from . import SwapctlError, runlog
 from .config import settings, get_iq_batch_size, get_iq_include_sanity
 
 log = logging.getLogger("swapctl.tester")
@@ -719,7 +719,8 @@ def _is_context_error(err: str) -> bool:
 
 def answer_question(q: dict, endpoint: str, model_id: str, *, effort: str = "",
                     sampling: dict | None = None, sys_prompt: str = "",
-                    thinking: bool = True) -> tuple[str, float, int, str | None]:
+                    thinking: bool = True,
+                    meta: dict | None = None) -> tuple[str, float, int, str | None]:
     """Ask one benchmark question exactly the way a scored run asks it.
 
     Calibration probes MUST go through here rather than calling _chat directly.
@@ -728,6 +729,10 @@ def answer_question(q: dict, endpoint: str, model_id: str, *, effort: str = "",
     difficulty I had calibrated for was not the difficulty that shipped.
 
     Returns (content, tokens_per_second, completion_tokens, error_or_None).
+
+    If `meta` is given it is filled with the raw reply of the request that
+    produced the answer (reasoning, content, usage, server timings, wall time)
+    for the run record; it never changes what is returned.
     """
     max_tok = q.get("max_tokens", 100)
     budget = _THINKING_BUDGET_BY_CATEGORY.get(q.get("category", ""), 128) if thinking else None
@@ -747,11 +752,14 @@ def answer_question(q: dict, endpoint: str, model_id: str, *, effort: str = "",
     # rather than the model. Allow for a slow model plus a long prefill.
     timeout_s = min(1800.0, max(300.0, max_tok / 4.0 + 180.0))
     content, tg, tokens = "", 0.0, 0
+    t_req = time.time()
+    last_data: dict | None = None
     try:
         data = _chat(endpoint, model_id, q["prompt"], max_tok, timeout=timeout_s,
                      reasoning_effort=effort,
                      sampling=sampling, system_prompt=q_sys_prompt, enable_thinking=thinking,
                      thinking_budget=budget)
+        last_data = data
         tg = (data.get("timings") or {}).get("predicted_per_second", 0) or 0
         tokens = (data.get("usage") or {}).get("completion_tokens", 0) or 0
         msg = data["choices"][0]["message"]
@@ -771,6 +779,7 @@ def answer_question(q: dict, endpoint: str, model_id: str, *, effort: str = "",
             if content2.strip():
                 content = content2
                 tokens = (data2.get("usage") or {}).get("completion_tokens", 0) or tokens
+                last_data = data2
     except httpx.HTTPStatusError as exc:
         # Keep the status and body: a 400 "exceeds context" is the model's limit,
         # a 503 is the server swapping. They must not be scored the same way.
@@ -780,10 +789,75 @@ def answer_question(q: dict, endpoint: str, model_id: str, *, effort: str = "",
         # decides whether it is the model's fault (an empty but successful reply)
         # or the harness's (a timeout, a reset, a 5xx).
         err = f"{type(exc).__name__}: {str(exc)[:200]}"
+    if meta is not None:
+        meta.clear()
+        meta.update(_reply_meta(last_data, time.time() - t_req))
     return content, tg, tokens, err
 
 
-def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = False) -> dict:
+def _reply_meta(data: dict | None, wall_s: float) -> dict:
+    """The parts of a chat reply a run record keeps."""
+    out: dict = {"wall_s": round(wall_s, 3), "reasoning": "", "content_raw": "",
+                 "prompt_tokens": None, "completion_tokens": None,
+                 "ttft_s": None, "decode_tps": None, "timings": None,
+                 "finish_reason": None}
+    if not data:
+        return out
+    try:
+        msg = data["choices"][0]["message"]
+        out["content_raw"] = msg.get("content") or ""
+        out["reasoning"] = msg.get("reasoning_content") or ""
+        out["finish_reason"] = data["choices"][0].get("finish_reason")
+    except (KeyError, IndexError, TypeError):
+        pass
+    usage = data.get("usage") or {}
+    out["prompt_tokens"] = usage.get("prompt_tokens")
+    out["completion_tokens"] = usage.get("completion_tokens")
+    tm = data.get("timings") or {}
+    if tm:
+        out["timings"] = {k: v for k, v in tm.items() if isinstance(v, (int, float))}
+        if tm.get("prompt_ms") is not None:
+            out["ttft_s"] = round(tm["prompt_ms"] / 1000.0, 3)
+        out["decode_tps"] = tm.get("predicted_per_second")
+    return out
+
+
+def _safe_write(writer: "runlog.RunWriter", footer: dict):
+    """The record is evidence, not the measurement: failing to save it must not
+    cost a finished run."""
+    try:
+        return writer.write(footer)
+    except Exception:
+        log.exception("could not write run record %s", writer.run_id)
+        return None
+
+
+def _iq_run_settings(rec, thinking: bool) -> dict:
+    """What a run's answers depend on besides the model build. Two runs are only
+    comparable when this is equal."""
+    from .config import get_iq_parallel, get_parallel_slots
+    snap = _settings_snapshot(rec)
+    snap.update({
+        "thinking": thinking,
+        "batch_size": get_iq_batch_size(),
+        "include_sanity": bool(get_iq_include_sanity()),
+        "parallel": get_parallel_slots() if get_iq_parallel() else 1,
+    })
+    return snap
+
+
+def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = False,
+                           reference_run: str = "", stop_on_diff: bool = False) -> dict:
+    sampler = runlog.GpuSampler()
+    sampler.start()
+    try:
+        return _iq_body(model_id, job_id, only_failed, reference_run, stop_on_diff, sampler)
+    finally:
+        sampler.stop()
+
+
+def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
+             stop_on_diff: bool, sampler: "runlog.GpuSampler") -> dict:
     from . import registry as _reg
     endpoint = settings.swap_endpoint.rstrip("/")
     bench = _load_benchmark()
@@ -829,7 +903,25 @@ def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = 
         questions = all_questions
         only_failed = False
 
+    run_settings = _iq_run_settings(rec, thinking)
+    qset = runlog.question_set_hash(questions)
+    comparer = None
+    if reference_run:
+        ref_id = runlog.find_reference(reference_run, model_id, "intelligence", HISTORY_PATH)
+        ref = runlog.load_run(ref_id)
+        runlog.check_settings(ref["header"], run_settings,
+                              None if only_failed else qset)
+        comparer = runlog.Comparer(ref_id, ref, stop_on_diff=stop_on_diff)
+
     _chat(endpoint, model_id, "Say OK", 5, enable_thinking=thinking)
+    run_id = runlog.make_run_id(model_id, job_id)
+    writer = runlog.RunWriter(run_id, {
+        "model_id": model_id, "test_type": "intelligence", "started_at": _now(),
+        "settings": run_settings, "question_set": qset, "n_questions": len(questions),
+        "only_failed": only_failed, "reference_run": comparer.ref_id if comparer else None,
+        "environment": runlog.fingerprint(model_id),
+    })
+    metas: dict[str, dict] = {}
     t_start = time.time()
 
     from .config import get_parallel_slots, get_iq_parallel
@@ -837,15 +929,17 @@ def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = 
     workers = max(1, min(get_parallel_slots(), total_q)) if get_iq_parallel() else 1
 
     def _answer_one(q: dict) -> tuple[dict, str, float, int, str | None]:
+        meta: dict = {}
         content, tg, tokens, err = answer_question(
             q, endpoint, model_id, effort=effort, sampling=sampling,
-            sys_prompt=sys_prompt, thinking=thinking)
+            sys_prompt=sys_prompt, thinking=thinking, meta=meta)
         if err and not content.strip():
             # One retry: a timeout or a reset is usually transient, and the
             # alternative is scoring a question the model never got to answer.
             content, tg, tokens, err = answer_question(
                 q, endpoint, model_id, effort=effort, sampling=sampling,
-                sys_prompt=sys_prompt, thinking=thinking)
+                sys_prompt=sys_prompt, thinking=thinking, meta=meta)
+        metas[q["id"]] = meta
         return (q, content, tg, tokens, err)
 
     def _answer_batch(qs: list[dict]) -> list[tuple[dict, str, float, int, str | None]]:
@@ -864,6 +958,7 @@ def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = 
                   f"starting with the question number, a full stop, and then only the "
                   f"answer — no working, no explanation, no repetition of the question.\n\n")
         prompt = header + "\n\n".join(f"{i}. {q['prompt']}" for i, q in enumerate(qs, 1))
+        t_req = time.time()
         try:
             data = _chat(endpoint, model_id, prompt, max_tok, reasoning_effort=effort,
                          sampling=sampling, system_prompt=sys_prompt,
@@ -881,6 +976,10 @@ def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = 
         if sum(1 for x in parts if x.strip()) < n:
             return [_answer_one(q) for q in qs]
         share = tokens // n if n else 0
+        bm = _reply_meta(data, time.time() - t_req)
+        for i, q in enumerate(qs):
+            metas[q["id"]] = {**bm, "reasoning": "", "content_raw": parts[i],
+                              "completion_tokens": share, "batched": n}
         return [(q, parts[i], tg, share, None) for i, q in enumerate(qs)]
 
     responses_by_idx: dict[int, tuple[dict, str, int, str | None]] = {}
@@ -920,10 +1019,37 @@ def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = 
             idxs = futures[fut]
             for idx, (q, content, tg, tokens, err) in zip(idxs, fut.result()):
                 responses_by_idx[idx] = (q, content, tokens, err)
+                m = metas.get(q["id"]) or {}
+                sha = runlog.answer_hash(m.get("reasoning", ""), m.get("content_raw") or content)
+                m["answer_sha256"] = sha
+                same = comparer.check(q["id"], sha, m.get("reasoning", ""),
+                                      m.get("content_raw") or content) if comparer else None
+                writer.add_question({
+                    "id": q["id"], "category": q.get("category"),
+                    "difficulty": q.get("difficulty", "medium"),
+                    "prompt_sha256": runlog.sha256_text(q["prompt"]),
+                    "reasoning": m.get("reasoning", ""), "content": m.get("content_raw") or content,
+                    "answer_sha256": sha, "completion_tokens": m.get("completion_tokens", tokens),
+                    "prompt_tokens": m.get("prompt_tokens"), "wall_s": m.get("wall_s"),
+                    "ttft_s": m.get("ttft_s"), "decode_tps": m.get("decode_tps") or (tg or None),
+                    "timings": m.get("timings"), "finish_reason": m.get("finish_reason"),
+                    "batched": m.get("batched"), "error": err, "same_as_reference": same,
+                })
                 if tg > 0:
                     tg_speeds.append(tg)
                     tg_by_idx[idx] = tg
             completed += len(idxs)
+            if comparer and comparer.stop_on_diff and comparer.first_diff:
+                for f in futures:
+                    f.cancel()
+                info = comparer.summary()
+                info["aborted_after_questions"] = completed
+                sampler.stop()
+                _safe_write(writer, {"status": "aborted_diff", "finished_at": _now(),
+                              "compare": info,
+                              "gpu": runlog.compact_series(sampler.samples)})
+                info["run_id"] = run_id
+                raise runlog.RunDiff(info)
             if job_id:
                 elapsed = time.time() - t_start
                 avg_per_q = elapsed / completed if completed > 0 else 0
@@ -1033,6 +1159,8 @@ def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = 
             q, content, _, _ = responses[i]
             verdict = _llm_judge(endpoint, q, content, under_test=model_id, judge=judge_used)
             details[i]["judge"] = "pass" if verdict else "fail"
+            writer.update_question(q["id"], judge="pass" if verdict else "fail",
+                                   judge_model=judge_used)
             if verdict:
                 details[i]["passed"] = True
                 cat = q["category"]
@@ -1108,7 +1236,20 @@ def _run_intelligence_test(model_id: str, job_id: str = "", only_failed: bool = 
     else:
         duration = new_duration
 
+    sampler.stop()
+    for d in details:
+        writer.update_question(d["id"], passed=d["passed"], errored=d["errored"])
+    compare_info = comparer.summary() if comparer else None
+    run_file = _safe_write(writer, {
+        "status": "complete", "finished_at": _now(), "duration": duration,
+        "score": score, "passed": total_passed, "total": total,
+        "judge_model": judge_used, "compare": compare_info,
+        "gpu": runlog.compact_series(sampler.samples),
+    })
+
     return {
+        "run_id": run_id if run_file else None,
+        "compare": compare_info,
         "score": score,
         # A run that lost a chunk of its questions to timeouts is not a
         # measurement. Report it loudly rather than letting the score stand alone.
@@ -1196,21 +1337,25 @@ def _speed_summary(tg_speeds: list[float]) -> dict:
     }
 
 
+def _settings_snapshot(rec) -> dict:
+    if not rec:
+        return {}
+    return {
+        "reasoning_format": rec.reasoning_format,
+        "reasoning_effort": rec.reasoning_effort,
+        "system_prompt": (rec.system_prompt or "")[:80],
+        "temp": getattr(rec, "sampling_temp", None),
+        "top_k": getattr(rec, "sampling_top_k", None),
+        "top_p": getattr(rec, "sampling_top_p", None),
+        "min_p": getattr(rec, "sampling_min_p", None),
+        "repeat_penalty": getattr(rec, "sampling_repeat_penalty", None),
+    }
+
+
 def _append_history(model_id: str, test_type: str, result: dict, backend: str | None = None) -> None:
     from . import registry as _reg
     rec = _reg.get(model_id)
-    settings_snapshot = {}
-    if rec:
-        settings_snapshot = {
-            "reasoning_format": rec.reasoning_format,
-            "reasoning_effort": rec.reasoning_effort,
-            "system_prompt": (rec.system_prompt or "")[:80],
-            "temp": rec.sampling_temp,
-            "top_k": rec.sampling_top_k,
-            "top_p": rec.sampling_top_p,
-            "min_p": rec.sampling_min_p,
-            "repeat_penalty": rec.sampling_repeat_penalty,
-        }
+    settings_snapshot = _settings_snapshot(rec)
     entry = {
         "ts": _now(),
         "model_id": model_id,
@@ -1225,6 +1370,17 @@ def _append_history(model_id: str, test_type: str, result: dict, backend: str | 
         "categories": {k: v.get("score") for k, v in (result.get("categories") or {}).items()},
         "settings": settings_snapshot,
     }
+    # Pointer to the full answer record; absent on old lines and on runs that
+    # produced none, which the UI treats as before.
+    if result.get("run_id"):
+        entry["run_id"] = result["run_id"]
+        cmp_ = result.get("compare") or {}
+        if cmp_:
+            entry["identical_to"] = cmp_.get("identical_to")
+            entry["compared_to"] = cmp_.get("reference_run")
+            entry["first_diff"] = (cmp_.get("first_diff") or {}).get("id")
+            entry["identical_count"] = cmp_.get("identical_count")
+            entry["different_count"] = cmp_.get("different_count")
     try:
         HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
         with HISTORY_PATH.open("a") as f:
@@ -1285,11 +1441,19 @@ def _process_job(job: dict) -> None:
             result = _run_spec_test(model_id)
             _update_registry(model_id, "speed_spec", result)
         elif test_type == "agentic":
-            result = _run_agentic_test(model_id)
+            result = _run_agentic_test(model_id, job_id=job.get("job_id", ""))
             _update_registry(model_id, "agentic", result)
         elif test_type == "intelligence":
-            result = _run_intelligence_test(model_id, job_id=job.get("job_id", ""), only_failed=job.get("only_failed", False))
+            result = _run_intelligence_test(
+                model_id, job_id=job.get("job_id", ""), only_failed=job.get("only_failed", False),
+                reference_run=job.get("reference_run", ""),
+                stop_on_diff=job.get("stop_on_diff", False))
             _update_registry(model_id, "intelligence", result)
+            if result.get("compare"):
+                with _lock:
+                    job["compare"] = result["compare"]
+            if job.get("profile") and result.get("run_id"):
+                _profile_after(model_id, result["run_id"], job)
         else:
             raise SwapctlError(f"unknown test type: {test_type}")
 
@@ -1301,6 +1465,14 @@ def _process_job(job: dict) -> None:
                 job["result"] = result
                 job["finished_at"] = _now()
 
+    except runlog.RunDiff as exc:
+        # Not a failure: the run did its job and found the builds differ.
+        with _lock:
+            _cancelled.discard(job.get("job_id", ""))
+            job["status"] = "diff"
+            job["compare"] = exc.info
+            job["run_id"] = exc.info.get("run_id")
+            job["finished_at"] = _now()
     except Exception as exc:
         log.exception("test failed for %s", model_id)
         with _lock:
@@ -1342,7 +1514,7 @@ def _ensure_worker() -> None:
         _worker_thread.start()
 
 
-def _run_agentic_test(model_id: str, scenario: str = "s2") -> dict:
+def _run_agentic_test(model_id: str, scenario: str = "s2", job_id: str = "") -> dict:
     """Three episodes of the tool-driven repair task, scored on EFFICIENCY.
 
     Solving is a gate, not the measure: both models tested solve every episode of
@@ -1357,9 +1529,49 @@ def _run_agentic_test(model_id: str, scenario: str = "s2") -> dict:
     """
     from .agentic import run_agentic
 
-    episodes = [run_agentic(settings.swap_endpoint, model_id, scenario=scenario)
-                for _ in range(3)]
-    return _score_agentic(episodes, scenario=scenario)
+    run_id = runlog.make_run_id(model_id, job_id)
+    writer = runlog.RunWriter(run_id, {
+        "model_id": model_id, "test_type": "agentic", "started_at": _now(),
+        "settings": {"scenario": scenario, **_settings_snapshot(_agentic_rec(model_id))},
+        "environment": runlog.fingerprint(model_id),
+    })
+    sampler = runlog.GpuSampler()
+    sampler.start()
+    episodes = []
+    try:
+        for n in range(3):
+            ep = run_agentic(settings.swap_endpoint, model_id, scenario=scenario)
+            episodes.append(ep)
+            writer.add_question({
+                "id": f"episode{n + 1}", "episode": ep,
+                "answer_sha256": runlog.sha256_text(json.dumps(ep, sort_keys=True, default=str)),
+            })
+    finally:
+        sampler.stop()
+        run_file = _safe_write(writer, {
+            "status": "complete" if len(episodes) == 3 else "aborted",
+            "finished_at": _now(), "gpu": runlog.compact_series(sampler.samples)})
+    res = _score_agentic(episodes, scenario=scenario)
+    res["run_id"] = run_id if run_file else None
+    return res
+
+
+def _agentic_rec(model_id: str):
+    from . import registry as _reg
+    return _reg.get(model_id)
+
+
+def _profile_after(model_id: str, run_id: str, job: dict) -> None:
+    """Opt-in decode slice, run after the scored part so it cannot perturb timing."""
+    try:
+        path = runlog.profile_slice(settings.swap_endpoint.rstrip("/"), model_id, run_id,
+                                    chat=_chat)
+        with _lock:
+            job["profile"] = str(path)
+    except Exception as exc:
+        log.exception("profile slice failed for %s", model_id)
+        with _lock:
+            job["profile_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
 def _score_agentic(episodes: list[dict], scenario: str = "s2") -> dict:
@@ -1397,12 +1609,29 @@ def _score_agentic(episodes: list[dict], scenario: str = "s2") -> dict:
     }
 
 
+def _validate_reference(model_id: str, reference_run: str, only_failed: bool) -> None:
+    """Refuse a bad comparison now, at the API, rather than after a model load."""
+    from . import registry as _reg
+    ref_id = runlog.find_reference(reference_run, model_id, "intelligence", HISTORY_PATH)
+    ref = runlog.load_run(ref_id)
+    rec = _reg.get(model_id)
+    thinking = bool(rec and rec.reasoning_format and rec.reasoning_format != "off")
+    runlog.check_settings(ref["header"], _iq_run_settings(rec, thinking), None)
+
+
 def enqueue(
     model_id: str,
     test_type: str = "speed",
     backend: str | None = None,
     only_failed: bool = False,
+    reference_run: str = "",
+    stop_on_diff: bool = False,
+    profile: bool = False,
 ) -> str:
+    if reference_run:
+        if test_type != "intelligence":
+            raise SwapctlError("reference_run is only supported for intelligence runs")
+        _validate_reference(model_id, reference_run, only_failed)
     job_id = uuid.uuid4().hex[:12]
     job = {
         "job_id": job_id,
@@ -1410,6 +1639,9 @@ def enqueue(
         "test_type": test_type,
         "backend": backend,
         "only_failed": only_failed,
+        "reference_run": reference_run,
+        "stop_on_diff": stop_on_diff,
+        "profile": profile,
         "status": "queued",
         "queued_at": _now(),
         "started_at": None,
@@ -1459,7 +1691,7 @@ def get_status(job_id: str) -> dict | None:
         job = dict(job)
     if "child_jobs" in job:
         children = [get_status(jid) for jid in job["child_jobs"]]
-        done = sum(1 for c in children if c and c.get("status") in ("done", "error"))
+        done = sum(1 for c in children if c and c.get("status") in ("done", "error", "diff"))
         total = len(children)
         job["progress"] = f"{done}/{total}"
         if done == total:
@@ -1523,14 +1755,14 @@ def cancel_all() -> int:
                 job["status"] = "cancelled"
                 job["finished_at"] = _now()
                 count += 1
-            elif "child_jobs" in job and job.get("status") not in ("done", "error", "cancelled"):
+            elif "child_jobs" in job and job.get("status") not in ("done", "error", "cancelled", "diff"):
                 job["status"] = "cancelled"
         return count
 
 
 def clear_finished() -> int:
     with _lock:
-        to_remove = [jid for jid, j in _jobs.items() if j.get("status") in ("done", "error", "cancelled")]
+        to_remove = [jid for jid, j in _jobs.items() if j.get("status") in ("done", "error", "cancelled", "diff")]
         for jid in to_remove:
             del _jobs[jid]
         return len(to_remove)

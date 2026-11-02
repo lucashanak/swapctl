@@ -34,7 +34,9 @@
           {% if r.test_type == 'intelligence' %}{{ r.score }}%{% elif r.tg_speed %}{{ r.tg_speed }} t/s{% endif %}
         </td>
         <td class="px-2 py-1 text-right text-slate-500">{% if r.duration %}{{ r.duration }}s{% endif %}</td>
+
         <td class="px-2 py-1 text-slate-400 font-mono text-[10px]">
+          {% if r.identical_to %}<span class="text-emerald-400" title="{{ r.run_id }}">= {{ r.identical_to }}</span> {% elif r.first_diff %}<span class="text-amber-400" title="{{ r.run_id }}">differs at {{ r.first_diff }}</span> {% endif %}
           {% set s = r.settings or {} %}
           {% if s.reasoning_effort %}eff={{ s.reasoning_effort }} {% endif %}
           {% if s.reasoning_format %}rf={{ s.reasoning_format }} {% endif %}

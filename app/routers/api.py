@@ -694,6 +694,9 @@ def test_run(
     test_type: str = Form("speed"),
     backend: str = Form("vulkan"),
     only_failed: bool = Form(False),
+    reference_run: str = Form(""),
+    stop_on_diff: bool = Form(False),
+    profile: bool = Form(False),
 ):
     from .. import tester
 
@@ -714,7 +717,12 @@ def test_run(
     elif test_type == "all":
         job_id = tester.enqueue(model_id, "intelligence")
     elif test_type == "intelligence":
-        job_id = tester.enqueue(model_id, "intelligence", only_failed=only_failed)
+        try:
+            job_id = tester.enqueue(model_id, "intelligence", only_failed=only_failed,
+                                    reference_run=reference_run.strip(),
+                                    stop_on_diff=stop_on_diff, profile=profile)
+        except SwapctlError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     elif test_type == "speed_spec":
         job_id = tester.enqueue(model_id, "speed_spec")
     elif test_type == "agentic":
@@ -818,6 +826,33 @@ def test_clear(request: Request):
     if _is_htmx(request):
         return Response(status_code=204, headers={"HX-Refresh": "true"})
     return JSONResponse({"ok": True, "cleared": n})
+
+
+@router.get("/test/job/{job_id}")
+def test_job(job_id: str):
+    """Status of one test job as JSON, without the bulky per-question details."""
+    from .. import tester
+
+    j = tester.get_status(job_id)
+    if j is None:
+        raise HTTPException(404, "unknown job")
+    res = j.get("result")
+    if isinstance(res, dict):
+        j["result"] = {k: v for k, v in res.items() if k not in ("details", "detail")}
+    return JSONResponse(j)
+
+
+@router.get("/test/run/{run_id}/summary")
+def test_run_summary(run_id: str):
+    """Header and footer of a recorded run (environment fingerprint, GPU series)."""
+    from .. import runlog
+
+    try:
+        r = runlog.load_run(run_id)
+    except SwapctlError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return JSONResponse({"header": r["header"], "footer": r["footer"],
+                         "questions": len(r["questions"])})
 
 
 @router.get("/test/history/{model_id}", response_class=HTMLResponse)
