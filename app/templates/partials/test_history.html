@@ -19,7 +19,7 @@
         <th class="text-left px-2 py-1">When</th>
         <th class="text-left px-2 py-1">Type</th>
         <th class="text-right px-2 py-1">Score</th>
-        <th class="text-right px-2 py-1">Dur</th>
+        <th class="text-right px-2 py-1" title="IQ: generation only, judge excluded">Dur</th>
         <th class="text-left px-2 py-1">Settings</th>
       </tr>
     </thead>
@@ -33,7 +33,7 @@
         <td class="px-2 py-1 text-right font-mono text-emerald-300">
           {% if r.test_type == 'intelligence' %}{{ r.score }}%{% elif r.tg_speed %}{{ r.tg_speed }} t/s{% endif %}
         </td>
-        <td class="px-2 py-1 text-right text-slate-500">{% if r.duration %}{{ r.duration }}s{% endif %}</td>
+        <td class="px-2 py-1 text-right text-slate-500">{% if r.gen_duration is defined and r.gen_duration is none %}<span title="generation time not reconstructable (old run); wall {{ r.wall_duration }}s incl. judge">—</span>{% elif r.duration %}<span title="{% if r.gen_duration is defined %}generation only, judge excluded{% if r.gen_duration_estimated %} (estimated from journal){% endif %}; wall {{ r.wall_duration }}s{% else %}wall clock, judge included{% endif %}">{% if r.gen_duration_estimated %}~{% endif %}{{ r.duration }}s</span>{% endif %}</td>
 
         <td class="px-2 py-1 text-slate-400 font-mono text-[10px]">
           {% if r.identical_to %}<span class="text-emerald-400" title="{{ r.run_id }}">= {{ r.identical_to }}</span> {% elif r.first_diff %}<span class="text-amber-400" title="{{ r.run_id }}">differs at {{ r.first_diff }}</span> {% endif %}

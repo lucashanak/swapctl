@@ -9,6 +9,7 @@ from fastapi.templating import Jinja2Templates
 
 from .. import ConfigError, SwapctlError
 from ..config import settings
+from ..tester import iq_duration
 
 PREFIX = settings.root_path
 from ..validation import (
@@ -931,7 +932,7 @@ def test_export():
         iq_score = (iq.get("score", 0) if isinstance(iq, dict) else 0) or 0
         iq_passed = iq.get("passed", "") if isinstance(iq, dict) else ""
         iq_total = iq.get("total", "") if isinstance(iq, dict) else ""
-        iq_dur = (iq.get("duration", 0) if isinstance(iq, dict) else 0) or 0
+        iq_dur = iq_duration(iq) or 0
         cats = iq.get("categories", {}) if isinstance(iq, dict) else {}
         cat_scores = [cats.get(c, {}).get("score", "") if cats else "" for c in categories]
         size_gb = round(r.size_bytes / 1024**3, 1) if r.size_bytes else ""

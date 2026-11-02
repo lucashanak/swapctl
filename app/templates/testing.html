@@ -354,7 +354,7 @@
         <th class="px-1.5 sm:px-2 py-2 text-center cursor-pointer select-none hover:text-slate-200" @click="sort('speed')"><span class="hidden sm:inline">Speed</span><span class="sm:hidden">Spd</span> <span x-text="indicator('speed')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-center hidden sm:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('spec')">Spec <span x-text="indicator('spec')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-center cursor-pointer select-none hover:text-slate-200" @click="sort('iq')">IQ <span x-text="indicator('iq')"></span></th>
-        <th class="px-2 py-2 text-center hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('iqdur')">IQ Time <span x-text="indicator('iqdur')"></span></th>
+        <th title="Generation time of the tested model; judge work excluded. Blank = not reconstructable for older runs." class="px-2 py-2 text-center hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('iqdur')">IQ gen time <span x-text="indicator('iqdur')"></span></th>
         <th class="px-2 py-2 text-center hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('suite')" title="tokens generated per second of IQ-suite wall clock — comparable across every model, whether or not the server batches concurrent requests">Suite t/s <span x-text="indicator('suite')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-center cursor-pointer select-none hover:text-slate-200" @click="sort('eff')">Eff <span x-text="indicator('eff')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-right">Actions</th>
@@ -1014,7 +1014,7 @@ function sortTestTable() {
       <tr>
         <th class="px-2 py-2">Model</th>
         <th class="px-2 py-2 text-center" title="Average completion tokens per IQ answer, thinking included (fewer = faster to the answer)">Tok/ans</th>
-        <th class="px-2 py-2 text-center">IQ time</th>
+        <th class="px-2 py-2 text-center">IQ gen time</th>
         <th class="px-2 py-2 text-center">IQ</th>
         <th class="px-2 py-2 text-center">Eff</th>
         <th class="px-2 py-2 text-center" title="Agentic score: solve rate x (reference turns / turns used)">Agent</th>

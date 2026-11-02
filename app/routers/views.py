@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
 from ..config import settings
+from ..tester import iq_duration
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -492,7 +493,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
     for r in records:
         tr = r.test_results or {}
         iq = tr.get("intelligence")
-        iq_dur = (iq.get("duration") if isinstance(iq, dict) else None) if iq else None
+        iq_dur = iq_duration(iq) if iq else None
         spec = tr.get("speed_spec")
         latest = latest_map.get(r.repo_id) if r.repo_id else None
         installed_lm = r.hf_last_modified
@@ -584,7 +585,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
 
     def _test_iq_duration(m):
         iq = m.get("intelligence")
-        return (iq.get("duration") if isinstance(iq, dict) else None) if iq else None
+        return iq_duration(iq) if iq else None
 
     _add_effectivity(models, _test_best_speed, _test_iq, _test_iq_duration)
     models.sort(key=lambda m: m["model_id"])

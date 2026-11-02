@@ -1131,6 +1131,11 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
     # Recorded in the result so a score always says who graded it, and a
     # judge-free score can never pass for a judged one.
     judge_used: str | None = None
+    # Generation ends here: everything below is the judge's work, including
+    # llama-swap loading it (and later swapping the tested model back), which
+    # says nothing about the model under test.
+    t_judge0 = time.time()
+    judged_count = 0
     if failed_indices:
         judge_used = resolve_judge(model_id)
         if judge_used is None:
@@ -1148,6 +1153,7 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
                 failed_indices = []
 
         n_failed = len(failed_indices)
+        judged_count = n_failed
         for ji, i in enumerate(failed_indices):
             if job_id and job_id in _cancelled:
                 raise SwapctlError("cancelled")
@@ -1228,13 +1234,25 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
             "total": vals["total"],
         }
 
-    new_duration = round(time.time() - t_start)
+    t_end = time.time()
+    new_wall = round(t_end - t_start)
+    new_gen = round(t_judge0 - t_start)
+    new_judge = round(t_end - t_judge0)
     if only_failed and prev_details and rec:
         prev = (rec.test_results or {}).get("intelligence") or {}
-        prev_duration = prev.get("duration")
-        duration = prev_duration if prev_duration else new_duration
+        prev_wall = prev.get("wall_duration") or prev.get("duration")
+        wall_duration = prev_wall if prev_wall else new_wall
+        if prev_wall and "gen_duration" in prev:
+            gen_duration, judge_duration = prev.get("gen_duration"), prev.get("judge_duration")
+        elif prev_wall:
+            gen_duration, judge_duration = None, None  # legacy run: split unknown
+        else:
+            gen_duration, judge_duration = new_gen, new_judge
     else:
-        duration = new_duration
+        wall_duration, gen_duration, judge_duration = new_wall, new_gen, new_judge
+    # `duration` is the generation-only time (None-safe fallback to wall for
+    # a partial re-run of a legacy result whose split is unknown).
+    duration = gen_duration if gen_duration is not None else wall_duration
 
     sampler.stop()
     for d in details:
@@ -1242,6 +1260,8 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
     compare_info = comparer.summary() if comparer else None
     run_file = _safe_write(writer, {
         "status": "complete", "finished_at": _now(), "duration": duration,
+        "gen_duration": gen_duration, "judge_duration": judge_duration,
+        "judged_count": judged_count, "wall_duration": wall_duration,
         "score": score, "passed": total_passed, "total": total,
         "judge_model": judge_used, "compare": compare_info,
         "gpu": runlog.compact_series(sampler.samples),
@@ -1263,6 +1283,10 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
         "passed": total_passed,
         "total": total,
         "duration": duration,
+        "gen_duration": gen_duration,
+        "judge_duration": judge_duration,
+        "judged_count": judged_count,
+        "wall_duration": wall_duration,
         "total_tokens": total_tokens,
         "avg_tokens": round(total_tokens / total, 1) if total > 0 else 0,
         # Decode speed was already being measured on every question and thrown
@@ -1283,6 +1307,21 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
     }
 
 
+def iq_duration(iq: dict | None) -> float | None:
+    """Generation-only IQ time: the tested model's answers, judge work excluded.
+
+    A result stamped by the split carries `gen_duration` (None = could not be
+    reconstructed, never guessed). A result predating the split has no such key
+    and only the old wall-clock `duration`, judge included, which is returned
+    as the best available number.
+    """
+    if not isinstance(iq, dict):
+        return None
+    if "gen_duration" in iq:
+        return iq["gen_duration"]
+    return iq.get("duration")
+
+
 def suite_throughput(iq_res: dict) -> float | None:
     """Tokens generated per second of suite wall clock.
 
@@ -1301,7 +1340,7 @@ def suite_throughput(iq_res: dict) -> float | None:
     divide.
     """
     det = iq_res.get("details") or []
-    dur = iq_res.get("duration") or 0
+    dur = iq_duration(iq_res) or 0
     if not det or not dur or dur <= 0:
         return None
     tokens = sum(d.get("tokens") or 0 for d in det)
@@ -1370,6 +1409,9 @@ def _append_history(model_id: str, test_type: str, result: dict, backend: str | 
         "categories": {k: v.get("score") for k, v in (result.get("categories") or {}).items()},
         "settings": settings_snapshot,
     }
+    if test_type == "intelligence" and "gen_duration" in result:
+        for k in ("gen_duration", "judge_duration", "judged_count", "wall_duration"):
+            entry[k] = result.get(k)
     # Pointer to the full answer record; absent on old lines and on runs that
     # produced none, which the UI treats as before.
     if result.get("run_id"):

@@ -13,6 +13,8 @@ from __future__ import annotations
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
+from ..tester import iq_duration
+
 router = APIRouter(tags=["public"])
 
 # Pořadí a zkratky kategorií inteligenčního testu. Cokoli, co v datech přijde
@@ -127,7 +129,7 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
             "iqw": iq.get("weighted_score"),
             "passed": iq.get("passed"),
             "total": iq.get("total"),
-            "iq_dur": iq.get("duration"),
+            "iq_dur": iq_duration(iq),
             "degraded": bool(iq.get("degraded")),
             "ag": ag.get("score"),
             "solve": ag.get("solve_rate"),
