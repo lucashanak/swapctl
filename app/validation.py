@@ -14,7 +14,7 @@ _FILENAME_RE = re.compile(
 
 _MAX_CTX = 1_048_576  # 1M tokens
 _MIN_CTX = 512
-_MAX_INSTALL_BYTES = 200 * 1024 ** 3  # 200 GiB per file
+_MAX_INSTALL_BYTES = 400 * 1024 ** 3  # 400 GiB per install, all split parts together (DeepSeek V4.1 UD-IQ1_M with its Engram shard is 233 GiB)
 
 
 def valid_model_id(value: str) -> str:
