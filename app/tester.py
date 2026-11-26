@@ -896,7 +896,7 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
     if only_failed and rec:
         prev = (rec.test_results or {}).get("intelligence") or {}
         prev_details = prev.get("details") or []
-        failed_ids = {d["id"] for d in prev_details if not d.get("passed")}
+        failed_ids = {d["id"] for d in prev_details if not d.get("passed") and not d.get("void")}
     if only_failed and failed_ids:
         questions = [q for q in all_questions if q["id"] in failed_ids]
     else:
@@ -1100,14 +1100,20 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
         ctx_limited = failed_req and _is_context_error(err)
         errored = failed_req and not ctx_limited
         passed = False if errored else _score_answer(q, content)
-        if not errored:
+        # A voided question (its key turned out to be wrong and its prompt must
+        # stay unchanged so runs remain comparable) is still asked and logged,
+        # but scores for nobody.
+        void = bool(q.get("void"))
+        if void:
+            passed = False
+        if not errored and not void:
             categories[cat]["total"] += 1
             categories[cat]["tokens"] += tokens
             difficulties[diff]["total"] += 1
             if passed:
                 categories[cat]["passed"] += 1
                 difficulties[diff]["passed"] += 1
-        else:
+        elif errored:
             categories[cat].setdefault("errored", 0)
             categories[cat]["errored"] += 1
 
@@ -1117,6 +1123,7 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
             "difficulty": diff,
             "passed": passed,
             "errored": errored,
+            "void": void,
             "context_limited": ctx_limited,
             "error": err if failed_req else None,
             "judge": None,
@@ -1125,7 +1132,7 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
             "response": content[:300],
         })
 
-        if not passed and not errored and content.strip():
+        if not passed and not errored and not void and content.strip():
             failed_indices.append(i)
 
     # Recorded in the result so a score always says who graded it, and a
@@ -1184,6 +1191,8 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
             qid = old["id"]
             d = new_by_id.get(qid, old)
             merged_details.append(d)
+            if d.get("void") or d.get("errored"):
+                continue
             cat = d["category"]
             diff = d.get("difficulty", "medium")
             categories.setdefault(cat, {"total": 0, "passed": 0, "tokens": 0})

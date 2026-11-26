@@ -303,9 +303,9 @@
    "category": "reasoning",
    "difficulty": "medium",
    "prompt": "Alice, Bob, Carol, and Dave each have a different favorite color: red, blue, green, yellow.\n- Alice does not like red or blue.\n- Bob likes green.\n- Carol does not like yellow.\n\nWhat color does Dave like? Reply with just the color.",
-   "expected": "red",
+   "expected": "cannot be determined",
    "match": "regex",
-   "regex": "(?i)\\bred\\b",
+   "regex": "(?i)(can ?not|can't|cannot) be (uniquely )?determined|undetermin|not (uniquely )?determin|not enough information|insufficient|ambiguous|red or blue|blue or red",
    "max_tokens": 300,
    "tier": "core"
   },
@@ -325,9 +325,9 @@
    "category": "reasoning",
    "difficulty": "hard",
    "prompt": "Five people (Ann, Ben, Cal, Dee, Eve) sit in a row of 5 seats.\n- Ann and Ben must sit next to each other.\n- Cal and Dee must NOT sit next to each other.\n\nHow many valid seating arrangements are there? Reply with just the number.",
-   "expected": "36",
+   "expected": "24",
    "match": "regex",
-   "regex": "\\b36\\b",
+   "regex": "\\b24\\b",
    "max_tokens": 500,
    "tier": "core"
   },
@@ -348,7 +348,7 @@
    "prompt": "You are in a room with two doors. One leads to freedom, one to death. There are two guards \u2014 one always lies, one always tells the truth, but you don't know which is which. You can ask exactly ONE question to ONE guard. What single yes/no question guarantees you find the door to freedom? Reply with the question.",
    "expected": "other guard",
    "match": "regex",
-   "regex": "(?i)(other guard|other one|the other|would the other)",
+   "regex": "(?i)(other guard|other one|the other|would the other|if i (were to )?ask(ed)? you\\b.*would you (say|answer|reply))",
    "max_tokens": 300,
    "tier": "core"
   },
@@ -357,9 +357,9 @@
    "category": "reasoning",
    "difficulty": "hard",
    "prompt": "A counterfeit coin weighs slightly more than a real coin. You have 9 coins, at most one of which is counterfeit. You have a balance scale with no weights. What is the minimum number of weighings needed to guarantee identifying whether there is a counterfeit coin, and if so which one? Reply with just the number.",
-   "expected": "2",
+   "expected": "3",
    "match": "regex",
-   "regex": "\\b2\\b",
+   "regex": "\\b3\\b",
    "max_tokens": 400,
    "tier": "core"
   },
@@ -576,9 +576,9 @@
    "category": "code",
    "difficulty": "hard",
    "prompt": "What is the time complexity of this algorithm? Give Big-O and explain.\n\n    def mystery(n):\n        if n <= 1:\n            return n\n        return mystery(n // 2) + mystery(n // 2) + n\n\nReply with just the Big-O notation (e.g. O(n log n)).",
-   "expected": "O(n log n)",
+   "expected": "O(n)",
    "match": "regex",
-   "regex": "O\\(n\\s*log\\s*n\\)|O\\(n\\s*lg\\s*n\\)|O\\(n\\s*\\*\\s*log\\s*n\\)",
+   "regex": "O\\(\\s*n\\s*\\)",
    "max_tokens": 300,
    "tier": "core"
   },
@@ -853,7 +853,7 @@
    "prompt": "Write a Python function `consistent_hash(key: str, nodes: list[str], replicas: int = 150) -> str` that implements consistent hashing. Use MD5 to hash both keys and virtual nodes. Each physical node gets `replicas` virtual nodes on the ring. Return the node responsible for the given key. Just the function (include imports).",
    "expected": "def consistent_hash",
    "match": "regex",
-   "regex": "def consistent_hash.*(md5|hashlib|bisect|sorted).*virtual|def consistent_hash.*bisect.*(ring|circle|hash)|def consistent_hash.*hashlib.*bisect",
+   "regex": "(?s)^(?=.*def consistent_hash)(?=.*(md5|hashlib))(?=.*(replicas|virtual|vnode))(?=.*(bisect|sorted|\\.sort\\())",
    "max_tokens": 800,
    "tier": "core"
   },
@@ -897,7 +897,7 @@
    "prompt": "Write a Python class `BloomFilter` with methods `add(item: str)` and `might_contain(item: str) -> bool`. Constructor takes `size: int` (bit array size) and `num_hashes: int`. Use double hashing: h_i(x) = (h1(x) + i * h2(x)) % size, where h1 and h2 are derived from MD5 and SHA256 respectively. Use a bytearray as the bit array. Just the class (include imports).",
    "expected": "class BloomFilter",
    "match": "regex",
-   "regex": "class BloomFilter.*(md5|hashlib).*(sha256|sha).*(bytearray|bitarray)|class BloomFilter.*def add.*def might_contain.*(hashlib|md5)",
+   "regex": "(?s)^(?=.*class BloomFilter)(?=.*md5)(?=.*sha256)(?=.*(bytearray|bitarray))(?=.*def add)(?=.*def might_contain)",
    "max_tokens": 900,
    "tier": "core"
   },
@@ -1175,7 +1175,9 @@
    "expected": "D",
    "match": "mcq",
    "max_tokens": 150,
-   "tier": "core"
+   "tier": "core",
+   "void": true,
+   "void_reason": "2026-11-26: 'p\u0159edseda' is its own declension pattern and is not among the options; the key 'soudce' is wrong. Prompt kept so runs stay comparable."
   },
   {
    "id": "czech_05",
@@ -2199,7 +2201,7 @@
    "prompt": "You are debugging a split-brain scenario in an etcd cluster. The 3-node cluster (node1, node2, node3) lost connectivity between node1 and the other two. Both partitions think they are the leader.\n\nAnswer precisely:\n1. Can the {node2, node3} partition still achieve quorum? (yes/no)\n2. Can the {node1} partition achieve quorum? (yes/no)\n3. What is the minimum number of nodes needed for quorum in a 3-node etcd cluster?\n4. What specific etcd command would you run to check cluster health from node1?\n\nReply as 4 numbered answers.",
    "expected": "yes",
    "match": "regex",
-   "regex": "(?i)1[.):]*\\s*yes.*2[.):]*\\s*no.*3[.):]*\\s*(2|two).*4[.):].*(etcdctl.*endpoint.*health|etcdctl.*cluster-health|etcdctl.*member list|ETCDCTL_API)",
+   "regex": "(?si)1\\W.*?\\byes\\b.*?2\\W.*?\\bno\\b.*?3\\W.*?\\b(2|two)\\b.*?4\\W.*?etcdctl.*?(endpoint\\s+(health|status)|cluster-health|member\\s+list)",
    "max_tokens": 300,
    "tier": "core"
   },
