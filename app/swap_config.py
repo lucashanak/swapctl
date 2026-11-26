@@ -901,6 +901,19 @@ def _disk_weight_bytes(model_id: str) -> int:
         return 0
 
 
+_FOOTPRINT_OVERRIDES_FILE = Path("/var/lib/swapctl/footprint_overrides.json")
+
+
+def _footprint_overrides() -> dict[str, int]:
+    """Operator-set live footprints in GiB ({"model-id": 60}), as bytes."""
+    try:
+        raw = json.loads(_FOOTPRINT_OVERRIDES_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {str(k): int(float(v) * 1024 ** 3) for k, v in raw.items()
+            if isinstance(v, (int, float)) and v > 0}
+
+
 def _model_sizes(models_block: dict | None = None) -> dict[str, int]:
     """Effective live GPU footprint per model = max(registry, on-disk) weights
     plus a KV reserve scaled by the model's actual ctx and cache type.
@@ -911,7 +924,14 @@ def _model_sizes(models_block: dict | None = None) -> dict[str, int]:
     from . import registry
     models_block = models_block or {}
     sizes = {}
+    overrides = _footprint_overrides()
     for rec in registry.list_all():
+        if rec.model_id in overrides:
+            # A measured footprint beats the estimate: gufo maps KV on demand,
+            # so ctx x KV tier over-reserves its models 2-3x and blocked
+            # sd-server from sharing with Ornith and 27B, which it did for weeks.
+            sizes[rec.model_id] = overrides[rec.model_id]
+            continue
         weights = max(int(rec.size_bytes or 0), _disk_weight_bytes(rec.model_id))
         if weights <= 0:
             continue

@@ -363,3 +363,21 @@ def test_rebuild_matrix_npu_twins_stay_under_expansion_limit(tmp_path: Path, mon
     expanded = sum(20 if n.endswith("_npu") else 1 for n in sets)
     assert expanded <= 500
     assert any(n.endswith("_npu") for n in sets)
+
+
+def test_footprint_override_replaces_the_estimate(tmp_path, monkeypatch):
+    from app import registry
+    recs = [SimpleNamespace(model_id=m, size_bytes=20 * 1024 ** 3, ctx_size=262144)
+            for m in ("gufo-ornith", "other")]
+    monkeypatch.setattr(registry, "list_all", lambda *a, **k: recs)
+    monkeypatch.setattr(swap_config, "_disk_weight_bytes", lambda m: 0)
+    monkeypatch.setattr(swap_config, "_kv_bytes", lambda m, ctx, f: 40 * 1024 ** 3)
+    f = tmp_path / "footprint_overrides.json"
+    monkeypatch.setattr(swap_config, "_FOOTPRINT_OVERRIDES_FILE", f)
+    assert swap_config._model_sizes({})["gufo-ornith"] == 60 * 1024 ** 3   # no file: estimate
+    f.write_text('{"gufo-ornith": 50, "bad": "x", "neg": -1}')
+    sizes = swap_config._model_sizes({})
+    assert sizes["gufo-ornith"] == 50 * 1024 ** 3
+    assert sizes["other"] == 60 * 1024 ** 3
+    f.write_text("not json")
+    assert swap_config._model_sizes({})["gufo-ornith"] == 60 * 1024 ** 3
