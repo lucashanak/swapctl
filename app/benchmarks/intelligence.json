@@ -327,7 +327,7 @@
    "prompt": "Five people (Ann, Ben, Cal, Dee, Eve) sit in a row of 5 seats.\n- Ann and Ben must sit next to each other.\n- Cal and Dee must NOT sit next to each other.\n\nHow many valid seating arrangements are there? Reply with just the number.",
    "expected": "24",
    "match": "regex",
-   "regex": "\\b24\\b",
+   "regex": "(?s)\\b24\\b(?!.*\\d)",
    "max_tokens": 500,
    "tier": "core"
   },
@@ -359,7 +359,7 @@
    "prompt": "A counterfeit coin weighs slightly more than a real coin. You have 9 coins, at most one of which is counterfeit. You have a balance scale with no weights. What is the minimum number of weighings needed to guarantee identifying whether there is a counterfeit coin, and if so which one? Reply with just the number.",
    "expected": "3",
    "match": "regex",
-   "regex": "\\b3\\b",
+   "regex": "(?s)\\b3\\b(?!.*\\d)",
    "max_tokens": 400,
    "tier": "core"
   },
@@ -578,7 +578,7 @@
    "prompt": "What is the time complexity of this algorithm? Give Big-O and explain.\n\n    def mystery(n):\n        if n <= 1:\n            return n\n        return mystery(n // 2) + mystery(n // 2) + n\n\nReply with just the Big-O notation (e.g. O(n log n)).",
    "expected": "O(n)",
    "match": "regex",
-   "regex": "O\\(\\s*n\\s*\\)",
+   "regex": "(?s)^\\W*O\\(\\s*n\\s*\\)",
    "max_tokens": 300,
    "tier": "core"
   },
