@@ -113,6 +113,12 @@ class Settings:
     # what swapctl probes; npu_lan_base is what the docs tell clients to call.
     npu_endpoint: str = field(default_factory=lambda: _env("SWAPCTL_NPU_ENDPOINT", "http://127.0.0.1:9135").rstrip("/"))
     npu_lan_base: str = field(default_factory=lambda: _env("SWAPCTL_NPU_LAN_BASE", "http://192.168.1.94:9135").rstrip("/"))
+    # Small ZFS records for files read row by row at decode time (see zfs_records).
+    # The host is an ssh target that can run `zfs` on the dataset mounted at
+    # models_dir; empty disables the rewrite.
+    zfs_rewrite_host: str = field(default_factory=lambda: _env("SWAPCTL_ZFS_REWRITE_HOST", ""))
+    zfs_dataset: str = field(default_factory=lambda: _env("SWAPCTL_ZFS_DATASET", ""))
+    zfs_small_recordsize: str = field(default_factory=lambda: _env("SWAPCTL_ZFS_SMALL_RECORDSIZE", "16K"))
 
 
 _DL_SPEED_FILE = Path("/var/lib/swapctl/dl_speed_limit")

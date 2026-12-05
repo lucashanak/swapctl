@@ -215,6 +215,34 @@ def _preflight(
     return total
 
 
+async def _small_records(job_id: str, part_paths: list[Path]) -> str | None:
+    """Rewrite shards read row by row at decode time into small ZFS records.
+
+    Runs before the model enters the llama-swap config, so nothing has the files
+    open. A failure leaves the model working, only slower; it is reported on the
+    job instead of failing the install.
+    """
+    from . import zfs_records
+    loop = asyncio.get_running_loop()
+    try:
+        files = await loop.run_in_executor(None, zfs_records.select_files, part_paths)
+    except Exception as exc:  # header read problems must not break an install
+        log.warning("small records: cannot inspect %s: %s", part_paths, exc)
+        return None
+    if not files:
+        return None
+    if not zfs_records.enabled():
+        msg = (f"{', '.join(p.name for p in files)} is read row by row at decode time; "
+               "set SWAPCTL_ZFS_REWRITE_HOST/SWAPCTL_ZFS_DATASET to move it into small ZFS records")
+        log.warning("small records: %s", msg)
+        return msg
+    _set(job_id, message=f"rewriting {len(files)} file(s) into {settings.zfs_small_recordsize} ZFS records")
+    res = await loop.run_in_executor(None, zfs_records.rewrite, files)
+    if res.status == "done":
+        return None
+    return f"small ZFS records {res.status}: {res.detail}"
+
+
 async def _do_install(
     job_id: str,
     repo_id: str,
@@ -234,6 +262,7 @@ async def _do_install(
     registry_written = False
     dir_created = False
     poll_task: asyncio.Task | None = None
+    records_warning: str | None = None
     try:
         part_filenames = hf_client.expand_split(repo_id, filename)
         total_expected = _preflight(repo_id, part_filenames, mmproj_filename)
@@ -252,6 +281,7 @@ async def _do_install(
             poll_task = asyncio.create_task(_poll_dir(job_id, model_dir))
             gguf_path: Path | None = None
             total_weight_bytes = 0
+            part_paths: list[Path] = []
             for idx, part in enumerate(part_filenames, start=1):
                 _set(
                     job_id,
@@ -259,6 +289,7 @@ async def _do_install(
                 )
                 path = await _download_part(job_id, repo_id, part, model_dir)
                 total_weight_bytes += path.stat().st_size
+                part_paths.append(path)
                 if part == filename:
                     gguf_path = path
             if gguf_path is None:
@@ -269,6 +300,7 @@ async def _do_install(
                 mmproj_path = await _download_part(
                     job_id, repo_id, mmproj_filename, model_dir
                 )
+            records_warning = await _small_records(job_id, part_paths)
             final_size = _dir_total_bytes(model_dir)
             _set(job_id, bytes_done=final_size, bytes_total=max(final_size, total_expected))
             size_bytes = total_weight_bytes
@@ -313,7 +345,10 @@ async def _do_install(
                 background.invalidate_now()
             except Exception:
                 pass
-        _set(job_id, status="done")
+        if records_warning:
+            _set(job_id, status="done", message=records_warning)
+        else:
+            _set(job_id, status="done")
     except hf_client.DownloadCancelled as exc:
         signal = str(exc)
         _CANCEL_FLAGS.pop(job_id, None)

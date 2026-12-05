@@ -110,6 +110,22 @@ swapctl is configured through environment variables (or `/etc/swapctl.env`):
 | `SWAPCTL_CTX_DEFAULT` | `65536` | Default context window size |
 | `SWAPCTL_BIND_HOST` | `0.0.0.0` | Host uvicorn binds to |
 | `SWAPCTL_BIND_PORT` | `8090` | Port uvicorn binds to |
+| `SWAPCTL_ZFS_REWRITE_HOST` | *(empty, off)* | ssh target that can run `zfs` on the models dataset, e.g. `root@zfs-host` |
+| `SWAPCTL_ZFS_DATASET` | *(empty, off)* | ZFS dataset mounted at `SWAPCTL_MODELS_DIR` |
+| `SWAPCTL_ZFS_SMALL_RECORDSIZE` | `16K` | Record size for files read row by row at decode time |
+
+### Small ZFS records after download
+
+Some runtimes read one tensor row by row from disk while decoding (the per-layer
+token embedding table of the qwen4exp family: Qwen3.8-Flash-Next, Qwen4). On a
+dataset with large records every 4 KiB row read pulls a whole record, which cut
+MTP decode from 81 to 72 tok/s on Qwen4-35B and roughly halved it on Flash-Next.
+With the two `SWAPCTL_ZFS_*` variables set, an install rewrites only the shards
+holding such a tensor into small records (dd while the dataset's recordsize is
+temporarily small, verified with cmp; `cp` would keep the old blocks through ZFS
+block cloning). Other models and shards keep the dataset's large records, which
+suit whole-weight loads. For an already installed model, stop it and run
+`.venv/bin/python -m app.zfs_records <model_dir>`.
 
 ## Security model
 
