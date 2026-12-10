@@ -1552,17 +1552,26 @@ def _is_npu_block(block: dict) -> bool:
     return "flm serve" in cmd or "flm " in cmd
 
 
+def _npu_block_cmd(tag: str, role: str, port: int) -> str:
+    from . import npu as npu_mod
+    args = " ".join(npu_mod.serve_args(tag, role))
+    return f"flm serve {args} --port {port} --host 127.0.0.1"
+
+
 def sync_npu_models(path: Path | None = None) -> list[str]:
     """Sync installed FLM (NPU) models into llama-swap config.
 
-    Adds new models, removes uninstalled ones. Returns list of synced model IDs.
+    Adds new models, removes uninstalled ones and rewrites the ``cmd`` of
+    existing ones when their serve role changed (an embedding, decision or
+    speech model needs ``-e``/``-d``/``-a``; ports are kept). Returns the
+    synced model IDs.
     """
     from . import npu as npu_mod
 
     if not npu_mod.available():
         return []
 
-    installed = npu_mod.installed_models()
+    roles = npu_mod.installed_roles()
     data = load(path)
     models_block = data.get("models")
     if not isinstance(models_block, CommentedMap):
@@ -1574,15 +1583,24 @@ def sync_npu_models(path: Path | None = None) -> list[str]:
         if isinstance(block, dict) and _is_npu_block(block)
     }
 
+    # Ports of every other model too: an NPU port must not collide with them.
+    other_ports: set[int] = set()
+    for mid, block in models_block.items():
+        if mid in existing_npu or not isinstance(block, dict):
+            continue
+        for text in (str(block.get("cmd", "")), str(block.get("proxy", ""))):
+            for m in re.finditer(r"(?:--port\s+|:)(\d{2,5})\b", text):
+                other_ports.add(int(m.group(1)))
+
     npu_ports: dict[str, int] = {}
     for mid in existing_npu:
         block = models_block[mid]
         cmd = block.get("cmd", "")
         m = _PORT_RE.search(cmd)
-        if m:
+        if m and int(m.group(1)) not in other_ports:
             npu_ports[mid] = int(m.group(1))
 
-    used_ports = set(npu_ports.values())
+    used_ports = set(npu_ports.values()) | other_ports
     next_port = NPU_PORT_BASE
     def _alloc_port() -> int:
         nonlocal next_port
@@ -1593,7 +1611,7 @@ def sync_npu_models(path: Path | None = None) -> list[str]:
         next_port += 1
         return p
 
-    wanted = {f"{NPU_MODEL_PREFIX}{tag}" for tag in installed}
+    wanted = {f"{NPU_MODEL_PREFIX}{tag}" for tag in roles}
     changed = False
 
     to_remove = existing_npu - wanted
@@ -1601,13 +1619,19 @@ def sync_npu_models(path: Path | None = None) -> list[str]:
         del models_block[mid]
         changed = True
 
-    for tag in installed:
+    for tag, role in roles.items():
         mid = f"{NPU_MODEL_PREFIX}{tag}"
-        if mid in models_block:
+        port = npu_ports.get(mid) or _alloc_port()
+        cmd = _npu_block_cmd(tag, role, port)
+        block = models_block.get(mid)
+        if isinstance(block, dict):
+            if block.get("cmd") != cmd:
+                block["cmd"] = cmd
+                block["proxy"] = f"http://127.0.0.1:{port}"
+                changed = True
             continue
-        port = _alloc_port()
         block = CommentedMap()
-        block["cmd"] = f"flm serve {tag} --port {port} --host 127.0.0.1"
+        block["cmd"] = cmd
         block["proxy"] = f"http://127.0.0.1:{port}"
         block["checkEndpoint"] = "/v1/models"
         models_block[mid] = block

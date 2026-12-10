@@ -381,3 +381,72 @@ def test_footprint_override_replaces_the_estimate(tmp_path, monkeypatch):
     assert sizes["other"] == 60 * 1024 ** 3
     f.write_text("not json")
     assert swap_config._model_sizes({})["gufo-ornith"] == 60 * 1024 ** 3
+
+
+def test_sync_npu_models_serves_each_role_with_its_flag(tmp_path: Path, monkeypatch) -> None:
+    """Embedding, decision and speech models need -e/-d/-a; chat models none.
+
+    An existing block keeps its port and only has its cmd rewritten.
+    """
+    from app import npu
+
+    path = tmp_path / "config.yaml"
+    path.write_text(NPU_YAML)
+    catalog = [
+        {"model": "qwen3:1.7b", "installed": True, "label": ["reasoning"]},
+        {"model": "whisper-v3:turbo", "installed": True, "asr": True,
+         "label": ["audio", "transcription"]},
+        {"model": "embed-gemma:300m", "installed": True, "label": ["embeddings"]},
+        {"model": "d3:lite", "installed": True, "label": ["decision"]},
+        {"model": "gemma4-it:e2b", "installed": True, "asr": True,
+         "label": ["audio", "chat-transcription"]},
+        {"model": "d3:ultra", "installed": False, "label": ["decision"]},
+    ]
+    monkeypatch.setattr(npu, "available", lambda: True)
+    monkeypatch.setattr(npu, "list_models", lambda: catalog)
+    monkeypatch.setattr(swap_config, "_model_sizes", lambda *a, **k: {})
+
+    synced = swap_config.sync_npu_models(path)
+    models = swap_config.load(path)["models"]
+
+    assert synced == sorted(f"npu/{m['model']}" for m in catalog if m["installed"])
+    assert models["npu/qwen3:1.7b"]["cmd"] == "flm serve qwen3:1.7b --port 9201 --host 127.0.0.1"
+    assert models["npu/whisper-v3:turbo"]["cmd"] == (
+        "flm serve -a whisper-v3:turbo --port 9205 --host 127.0.0.1")
+    assert models["npu/embed-gemma:300m"]["cmd"].startswith("flm serve -e embed-gemma:300m --port ")
+    assert models["npu/d3:lite"]["cmd"].startswith("flm serve -d d3:lite --port ")
+    assert models["npu/gemma4-it:e2b"]["cmd"].startswith("flm serve gemma4-it:e2b --port ")
+    assert "npu/d3:ultra" not in models
+    ports = [swap_config._PORT_RE.search(models[m]["cmd"]).group(1) for m in synced]
+    assert len(set(ports)) == len(ports)
+
+
+def test_sync_npu_models_avoids_ports_of_other_models(tmp_path: Path, monkeypatch) -> None:
+    """A new NPU model must not take a port another (GPU) model listens on,
+    and an existing NPU block that collides is moved to a free port."""
+    from app import npu
+
+    path = tmp_path / "config.yaml"
+    path.write_text(NPU_YAML + """\
+  whisper-gpu:
+    cmd: whisper-server --port 9200
+    proxy: http://127.0.0.1:9200
+  other-gpu:
+    cmd: llama-server --port 9201
+    proxy: http://127.0.0.1:9201
+""")
+    catalog = [
+        {"model": "qwen3:1.7b", "installed": True, "label": []},
+        {"model": "embed-gemma:300m", "installed": True, "label": ["embeddings"]},
+    ]
+    monkeypatch.setattr(npu, "available", lambda: True)
+    monkeypatch.setattr(npu, "list_models", lambda: catalog)
+    monkeypatch.setattr(swap_config, "_model_sizes", lambda *a, **k: {})
+
+    swap_config.sync_npu_models(path)
+    models = swap_config.load(path)["models"]
+    ports = {m: int(swap_config._PORT_RE.search(models[m]["cmd"]).group(1)) for m in models}
+    assert ports["npu/embed-gemma:300m"] not in (9200, 9201)
+    assert ports["npu/qwen3:1.7b"] not in (9200, 9201)  # was 9201, collided
+    assert models["npu/qwen3:1.7b"]["proxy"] == f"http://127.0.0.1:{ports['npu/qwen3:1.7b']}"
+    assert len(set(ports.values())) == len(ports)

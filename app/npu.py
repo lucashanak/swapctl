@@ -55,6 +55,37 @@ def installed_models() -> list[str]:
     return [m["model"] for m in list_models() if m.get("installed")]
 
 
+def model_role(meta: dict) -> str:
+    """What a catalog entry serves: chat, embeddings, decision or asr.
+
+    FLM labels embedding and decision models, and marks speech models with
+    ``asr``; models labelled ``chat-transcription`` (Gemma 4, Nemotron Bolt)
+    chat as well and are served as chat models.
+    """
+    labels = set(meta.get("label") or [])
+    if "embeddings" in labels:
+        return "embeddings"
+    if "decision" in labels:
+        return "decision"
+    if meta.get("asr") and "chat-transcription" not in labels:
+        return "asr"
+    return "chat"
+
+
+_ROLE_FLAG = {"embeddings": "-e", "decision": "-d", "asr": "-a"}
+
+
+def serve_args(tag: str, role: str) -> list[str]:
+    """``flm serve`` arguments that load ``tag`` in its role (FLM >= 1.0.12)."""
+    flag = _ROLE_FLAG.get(role)
+    return [flag, tag] if flag else [tag]
+
+
+def installed_roles() -> dict[str, str]:
+    """Installed model tag -> role."""
+    return {m["model"]: model_role(m) for m in list_models() if m.get("installed")}
+
+
 def remove_model(model: str) -> str | None:
     if not available():
         return "FLM not installed"
@@ -176,8 +207,9 @@ def start_serve(model: str, port: int = DEFAULT_SERVE_PORT) -> str | None:
             return None
         stop_serve()
     try:
+        role = installed_roles().get(model, "chat")
         _SERVE_PROC = subprocess.Popen(
-            ["flm", "serve", model, "--port", str(port), "--host", "0.0.0.0"],
+            ["flm", "serve", *serve_args(model, role), "--port", str(port), "--host", "0.0.0.0"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
