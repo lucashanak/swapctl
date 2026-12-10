@@ -977,6 +977,13 @@ def test_export():
     )
 
 
+@router.get("/memory-slots")
+async def memory_slots_json():
+    from .. import memslots
+
+    return JSONResponse(await memslots.collect())
+
+
 @router.get("/status")
 def status_json():
     from .. import registry, system

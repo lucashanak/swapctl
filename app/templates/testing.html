@@ -148,6 +148,73 @@
   </div>
 </div>
 
+{# ── Memory per model + slots ───────────────────────────────── #}
+<div class="bg-slate-800 rounded-lg shadow p-3 sm:p-4 mb-4 sm:mb-6" x-data="memSlots('{{ root_path }}/api/memory-slots')">
+  <div class="text-xs uppercase text-slate-400 tracking-wide mb-2">Memory per model</div>
+  <template x-if="d && d.total_mb">
+    <div>
+      <div class="flex h-5 rounded overflow-hidden bg-slate-700">
+        <template x-for="(m, i) in gpuModels()" :key="m.model_id">
+          <div :class="colors[i % colors.length]" :style="'width:' + pct(m.mem_mb) + '%'" :title="m.model_id + ' ' + gib(m.mem_mb)"></div>
+        </template>
+        <div class="bg-slate-500" :style="'width:' + pct(d.other_mb) + '%'" :title="'other/system ' + gib(d.other_mb)"></div>
+      </div>
+      <div class="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-[11px] text-slate-300">
+        <template x-for="(m, i) in gpuModels()" :key="m.model_id">
+          <span><span class="inline-block w-2 h-2 rounded-sm mr-1" :class="colors[i % colors.length]"></span><span class="font-mono" x-text="m.model_id"></span> <span x-text="gib(m.mem_mb)"></span></span>
+        </template>
+        <span><span class="inline-block w-2 h-2 rounded-sm mr-1 bg-slate-500"></span>other/system <span x-text="gib(d.other_mb)"></span></span>
+        <span class="text-slate-500">free <span x-text="gib(d.free_mb)"></span> of <span x-text="gib(d.total_mb)"></span></span>
+      </div>
+    </div>
+  </template>
+  <template x-if="d && !d.total_mb"><div class="text-xs text-slate-500">GPU memory n/a</div></template>
+  <template x-if="d && d.models.length === 0"><div class="text-xs text-slate-500 mt-2">no model loaded</div></template>
+  <template x-for="m in (d ? d.models : [])" :key="m.model_id">
+    <div class="mt-3 flex flex-wrap items-center gap-2">
+      <span class="font-mono text-xs w-64 truncate" x-text="m.model_id"></span>
+      <template x-if="m.source === 'rss'"><span class="text-[10px] text-slate-500" x-text="'RSS ' + gib(m.mem_mb) + ' (not GPU)'"></span></template>
+      <template x-for="s in m.slots" :key="s.id">
+        <span class="text-[10px] px-1.5 py-0.5 rounded font-mono" :class="s.busy ? 'bg-amber-600 text-white animate-pulse' : 'bg-slate-700 text-slate-300'" :title="slotTip(s)" x-text="'#' + s.id"></span>
+      </template>
+      <template x-if="m.slots.length === 0 && m.kind === 'slots'"><span class="text-[10px] text-slate-500">slots unavailable</span></template>
+    </div>
+  </template>
+  <template x-if="d && d.fit.length">
+    <details class="mt-3 text-[11px] text-slate-400">
+      <summary class="cursor-pointer">Fit preview (estimate vs. free memory)</summary>
+      <div class="mt-1 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-4">
+        <template x-for="f in d.fit" :key="f.model_id">
+          <div class="flex justify-between"><span class="font-mono truncate" x-text="f.model_id"></span><span :class="f.fits ? 'text-emerald-400' : 'text-rose-400'" x-text="gib(f.est_mb)"></span></div>
+        </template>
+      </div>
+    </details>
+  </template>
+</div>
+<script>
+function memSlots(url) {
+  return {
+    d: window.__memSlots || null,
+    colors: ['bg-sky-500', 'bg-emerald-500', 'bg-fuchsia-500', 'bg-amber-500', 'bg-indigo-500', 'bg-rose-500'],
+    init() {
+      const load = () => fetch(url, {headers: {Accept: 'application/json'}})
+        .then(r => r.json()).then(j => { this.d = window.__memSlots = j; }).catch(() => {});
+      load();
+      // stop polling once the node is gone (page swapped out)
+      const t = setInterval(() => { this.$el.isConnected ? load() : clearInterval(t); }, 3000);
+    },
+    gpuModels() { return this.d.models.filter(m => m.source === 'fdinfo'); },
+    pct(mb) { return this.d.total_mb ? Math.min(100, mb / this.d.total_mb * 100) : 0; },
+    gib(mb) { return (mb / 1024).toFixed(1) + ' GiB'; },
+    slotTip(s) {
+      return 'slot ' + s.id + (s.busy ? ' busy' : ' idle') + '\nprompt ' + (s.prompt ?? '-') +
+        ' tok, cached ' + (s.cached ?? '-') + ', decoded ' + (s.decoded ?? '-') +
+        (s.remain != null && s.remain >= 0 ? ', remaining ' + s.remain : '') + '\nctx ' + (s.n_ctx ?? '-');
+    },
+  };
+}
+</script>
+
 {# ── Power Controls ──────────────────────────────────────────── #}
 {% if power %}
 <div x-data="{ powerOpen: false }" class="mb-4 sm:mb-6">
