@@ -41,7 +41,8 @@ def test_stream_first_last_usage_and_reasoning():
         {"choices": [{"delta": {"role": "assistant"}}]},  # no text: does not start the clock
         _delta(reasoning="hmm"), _delta("Hel"), _delta("lo"),
         {"choices": [{"delta": {}, "finish_reason": "length"}]},
-        {"choices": [], "usage": {"prompt_tokens": 5000, "completion_tokens": 512}})
+        {"choices": [], "usage": {"prompt_tokens": 5000, "completion_tokens": 512},
+         "timings": {"draft_n": 400, "draft_n_accepted": 300}})
     s = speedtest.consume_stream(lines, clock=Clock(10.0, 10.5, 15.11))
     assert s["first"] == 10.0 and s["last"] == 15.11
     assert s["chunks"] == 3 and s["text"] == "Hello" and s["reasoning_chars"] == 3
@@ -50,12 +51,14 @@ def test_stream_first_last_usage_and_reasoning():
     assert m["ttft"] == pytest.approx(1.0)
     assert m["decode_tps"] == pytest.approx(511 / 5.11)  # tokens after the first, over first..last
     assert m["prompt_tokens"] == 5000 and m["usage_reported"] is True
+    assert m["draft_accept_pct"] == 75.0
 
 
 def test_stream_without_usage_counts_chunks_and_says_so():
     s = speedtest.consume_stream(_sse(_delta("a"), _delta("b"), _delta("c")), clock=Clock(1.0, 2.0, 3.0))
     m = speedtest.request_metrics(0.0, 3.0, s)
     assert m["completion_tokens"] == 3 and m["usage_reported"] is False
+    assert m["draft_accept_pct"] is None, "no timings, no acceptance"
     assert m["decode_tps"] == pytest.approx(1.0)
 
 
@@ -96,7 +99,7 @@ def test_row_median_min_max_text():
 def test_summarize_rows_in_scoreboard_order():
     recs = [
         {"section": "load", "wall": 31.0},
-        {"section": "c1", "case": "code_5k", "decode_tps": 150.0},
+        {"section": "c1", "case": "code_5k", "decode_tps": 150.0, "draft_accept_pct": 80.0},
         {"section": "c1", "case": "prose_4k", "decode_tps": 90.0},
         {"section": "c1", "case": "code_5k", "decode_tps": 160.0},
         {"section": "c1", "case": "prose_4k", "decode_tps": 5.0, "err": "HTTP 500"},
@@ -114,6 +117,7 @@ def test_summarize_rows_in_scoreboard_order():
     assert [r["key"] for r in rows][:3] == ["load_s", "c1_decode_code", "c1_decode_prose"]
     assert by["c1_decode_code"]["median"] == 155.0 and by["c1_decode_code"]["n"] == 2
     assert by["c1_decode_prose"]["n"] == 1, "an errored request does not count"
+    assert by["c1_accept_code"]["values"] == [80.0] and "c1_accept_prose" not in by
     assert by["conc8_agg_decode"]["values"] == [160.0], "a rep with an errored stream is dropped whole"
     assert by["conc8_ttft"]["label"] == "CONC8 median TTFT (s)"
     assert by["prefill_31k_wall"]["median"] == 11.0

@@ -410,7 +410,7 @@ def consume_stream(lines: Iterable[str], clock: Callable[[], float] = time.monot
     """Read an OpenAI chat-completions SSE stream. first/last are the clock at
     the first and last chunk carrying text (content or reasoning)."""
     first = last = None
-    usage = finish = None
+    usage = finish = timings = None
     chunks = 0
     content: list[str] = []
     reasoning_chars = 0
@@ -426,6 +426,8 @@ def consume_stream(lines: Iterable[str], clock: Callable[[], float] = time.monot
             continue
         if o.get("usage"):
             usage = o["usage"]
+        if isinstance(o.get("timings"), dict):
+            timings = o["timings"]  # llama.cpp and gufo: draft counts for speculative decoding
         ch = o.get("choices") or []
         if not ch:
             continue
@@ -441,7 +443,7 @@ def consume_stream(lines: Iterable[str], clock: Callable[[], float] = time.monot
             content.append(c)
             reasoning_chars += len(r)
     return {"first": first, "last": last, "usage": usage, "finish": finish, "chunks": chunks,
-            "text": "".join(content), "reasoning_chars": reasoning_chars}
+            "text": "".join(content), "reasoning_chars": reasoning_chars, "timings": timings}
 
 
 def request_metrics(t0: float, end: float, s: dict) -> dict:
@@ -455,10 +457,13 @@ def request_metrics(t0: float, end: float, s: dict) -> dict:
     first, last = s["first"], s["last"]
     ttft = (first - t0) if first is not None else None
     dec = (ct - 1) / (last - first) if first is not None and last and last > first and ct > 1 else None
+    tm = s.get("timings") or {}
+    drafted = tm.get("draft_n") or 0
+    accept = round(100.0 * (tm.get("draft_n_accepted") or 0) / drafted, 1) if drafted else None
     return {"t0": t0, "end": end, "first": first, "last": last, "ttft": ttft, "decode_tps": dec,
             "prompt_tokens": u.get("prompt_tokens"), "completion_tokens": ct,
             "usage_reported": counted, "finish": s["finish"], "reasoning_chars": s["reasoning_chars"],
-            "sha": hashlib.sha1(s["text"].encode()).hexdigest()[:12]}
+            "draft_accept_pct": accept, "sha": hashlib.sha1(s["text"].encode()).hexdigest()[:12]}
 
 
 def _body(model: str, content: str, max_tokens: int, stream: bool) -> dict:
@@ -581,6 +586,10 @@ def summarize(records: list[dict], sensors: list[dict] | None = None,
         elif sec == "c1" and not r.get("err"):
             kind = r["case"].split("_")[0]
             add(f"c1_decode_{kind}", f"C1 decode {kind} (tok/s)", r.get("decode_tps"), "hi")
+    for r in records:
+        if r.get("section") == "c1" and not r.get("err"):
+            kind = r["case"].split("_")[0]
+            add(f"c1_accept_{kind}", f"C1 draft acceptance {kind} (%)", r.get("draft_accept_pct"), "info")
     for r in records:
         if r.get("section") == "conc" and not r.get("errors"):
             n = r["n"]
