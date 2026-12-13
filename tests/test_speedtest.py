@@ -1,0 +1,313 @@
+"""Speed test: stream parsing, aggregation, context skips, locks, storage, API."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from app import SwapctlError, speedtest
+
+
+# ---------------------------------------------------------------- stream parsing
+
+def _sse(*objs) -> list[str]:
+    return [f"data: {json.dumps(o)}" for o in objs] + ["data: [DONE]"]
+
+
+def _delta(text="", reasoning=""):
+    d = {}
+    if text:
+        d["content"] = text
+    if reasoning:
+        d["reasoning_content"] = reasoning
+    return {"choices": [{"delta": d, "finish_reason": None}]}
+
+
+class Clock:
+    def __init__(self, *ticks):
+        self.ticks = list(ticks)
+
+    def __call__(self):
+        return self.ticks.pop(0)
+
+
+def test_stream_first_last_usage_and_reasoning():
+    lines = ["", ": keep-alive"] + _sse(
+        {"choices": [{"delta": {"role": "assistant"}}]},  # no text: does not start the clock
+        _delta(reasoning="hmm"), _delta("Hel"), _delta("lo"),
+        {"choices": [{"delta": {}, "finish_reason": "length"}]},
+        {"choices": [], "usage": {"prompt_tokens": 5000, "completion_tokens": 512}})
+    s = speedtest.consume_stream(lines, clock=Clock(10.0, 10.5, 15.11))
+    assert s["first"] == 10.0 and s["last"] == 15.11
+    assert s["chunks"] == 3 and s["text"] == "Hello" and s["reasoning_chars"] == 3
+    assert s["finish"] == "length"
+    m = speedtest.request_metrics(9.0, 15.2, s)
+    assert m["ttft"] == pytest.approx(1.0)
+    assert m["decode_tps"] == pytest.approx(511 / 5.11)  # tokens after the first, over first..last
+    assert m["prompt_tokens"] == 5000 and m["usage_reported"] is True
+
+
+def test_stream_without_usage_counts_chunks_and_says_so():
+    s = speedtest.consume_stream(_sse(_delta("a"), _delta("b"), _delta("c")), clock=Clock(1.0, 2.0, 3.0))
+    m = speedtest.request_metrics(0.0, 3.0, s)
+    assert m["completion_tokens"] == 3 and m["usage_reported"] is False
+    assert m["decode_tps"] == pytest.approx(1.0)
+
+
+def test_empty_stream_has_no_speed():
+    m = speedtest.request_metrics(0.0, 1.0, speedtest.consume_stream(["data: [DONE]"]))
+    assert m["ttft"] is None and m["decode_tps"] is None
+
+
+# ---------------------------------------------------------------- aggregation
+
+def _req(t0, first, last, ct, err=None):
+    return {"t0": t0, "end": last + 0.1, "first": first, "last": last, "ttft": first - t0,
+            "decode_tps": (ct - 1) / (last - first), "completion_tokens": ct, "err": err}
+
+
+def test_conc_aggregate():
+    agg = speedtest.conc_aggregate([_req(0, 1, 5, 401), _req(0, 2, 6, 401), _req(0, 3, 4, 201)], 3)
+    assert agg["total_tokens"] == 1003
+    assert agg["agg_decode_tps"] == pytest.approx(1003 / 5)      # last token 6 - first token 1
+    assert agg["agg_tps_wall"] == pytest.approx(1003 / 6.1)      # first send to last end
+    assert agg["median_ttft"] == 2 and agg["max_ttft"] == 3
+    assert agg["errors"] == 0
+
+
+def test_conc_aggregate_counts_errors_and_missing_streams():
+    agg = speedtest.conc_aggregate([_req(0, 1, 5, 400), _req(0, 1, 5, 0, err="HTTP 500")], 3)
+    assert agg["errors"] == 2
+
+
+def test_row_median_min_max_text():
+    r = speedtest._row("k", "C1 decode code (tok/s)", [157.2, 147.0, 156.9, None], "hi")
+    assert r["median"] == pytest.approx(156.9) and r["min"] == 147.0 and r["max"] == 157.2
+    assert r["n"] == 3 and r["text"] == "157 [147–157]"
+    assert speedtest._row("k", "x", [5.4], "lo")["text"] == "5.40"
+    assert speedtest._row("k", "x", [None], "lo") is None
+
+
+def test_summarize_rows_in_scoreboard_order():
+    recs = [
+        {"section": "load", "wall": 31.0},
+        {"section": "c1", "case": "code_5k", "decode_tps": 150.0},
+        {"section": "c1", "case": "prose_4k", "decode_tps": 90.0},
+        {"section": "c1", "case": "code_5k", "decode_tps": 160.0},
+        {"section": "c1", "case": "prose_4k", "decode_tps": 5.0, "err": "HTTP 500"},
+        {"section": "prefill", "case": "prose_31k", "wall": 10.0, "prompt_tokens": 31000, "e0": 0, "e1": 10},
+        {"section": "prefill", "case": "prose_31k", "wall": 12.0, "prompt_tokens": 31000, "e0": 0, "e1": 12},
+        {"section": "prefill", "case": "code_175k", "wall": 99.0, "err": "context"},
+        {"section": "ttft", "long": {"ttft": 16.0}, "short": [{"ttft": 0.3}, {"ttft": 1.1}, {"ttft": 0.5}]},
+        {"section": "conc", "n": 8, "rep": 0, "agg_decode_tps": 160.0, "agg_tps_wall": 150.0,
+         "median_ttft": 5.4, "total_tokens": 4096, "errors": 0},
+        {"section": "conc", "n": 8, "rep": 1, "agg_decode_tps": 1.0, "agg_tps_wall": 1.0,
+         "median_ttft": 99.0, "total_tokens": 10, "errors": 1},
+    ]
+    rows = speedtest.summarize(recs)
+    by = {r["key"]: r for r in rows}
+    assert [r["key"] for r in rows][:3] == ["load_s", "c1_decode_code", "c1_decode_prose"]
+    assert by["c1_decode_code"]["median"] == 155.0 and by["c1_decode_code"]["n"] == 2
+    assert by["c1_decode_prose"]["n"] == 1, "an errored request does not count"
+    assert by["conc8_agg_decode"]["values"] == [160.0], "a rep with an errored stream is dropped whole"
+    assert by["conc8_ttft"]["label"] == "CONC8 median TTFT (s)"
+    assert by["prefill_31k_wall"]["median"] == 11.0
+    assert by["prefill_31k_tps"]["median"] == pytest.approx((3100 + 31000 / 12) / 2)
+    assert "prefill_175k_wall" not in by
+    assert by["ttft_short"]["n"] == 3 and by["ttft_short_worst"]["median"] == 1.1
+    assert by["ttft_long"]["label"] == "43K TTFT with 3 short arrivals (s)"
+    head = speedtest.headline(rows, recs)
+    assert head["c1_decode"] == 150.0  # median of 150, 90, 160
+    assert head["conc_agg_decode"] == 160.0 and head["conc_level"] == 8
+    assert head["prefill_depth"] == "31K"
+
+
+def test_summarize_sensors_memory_and_energy():
+    sensors = [{"t": float(t), "sclk": 2400.0, "ppt": 100.0, "gtt": 10.0 + (t == 5) * 58.4, "vram": 0.5}
+               for t in range(0, 11)]
+    recs = [{"section": "conc", "n": 8, "rep": 0, "agg_decode_tps": 160.0, "agg_tps_wall": 150.0,
+             "median_ttft": 5.0, "total_tokens": 500, "errors": 0},
+            {"section": "prefill", "case": "code_43k", "wall": 4.0, "prompt_tokens": 40000, "e0": 2.0, "e1": 6.0}]
+    rows = speedtest.summarize(recs, sensors, {"conc": (0.0, 10.0)}, {"gtt": 10.0, "vram": 0.5})
+    by = {r["key"]: r for r in rows}
+    assert by["gtt_peak"]["median"] == pytest.approx(58.4)
+    assert "vram_peak" not in by, "no VRAM growth, no row"
+    assert by["conc_energy"]["median"] == pytest.approx(1000.0 / 500)   # 100 W x 10 s / 500 tokens
+    assert by["conc_energy"]["label"] == "C8 energy (J/output token)"
+    assert by["conc_ppt"]["median"] == 100.0 and by["conc_sclk"]["median"] == 2400.0
+    assert by["prefill_43k_energy"]["median"] == pytest.approx(400.0 / 40000 * 1e3)
+
+
+# ---------------------------------------------------------------- limits and prompts
+
+def test_engine_limits_gufo_context_is_per_session():
+    cmd = "/opt/gufo/bin/gufo serve --host 127.0.0.1 --port 9161 --sessions 8 llm --model /m/a.gguf --context 262144"
+    assert speedtest.engine_limits(cmd) == {"ctx_per_request": 262144, "sessions": 8, "engine": "gufo"}
+
+
+def test_engine_limits_llama_server_slots_share_the_context():
+    cmd = "/usr/bin/llama-server -m /m/a.gguf -c 65536 -np 4 --port 9100"
+    assert speedtest.engine_limits(cmd)["ctx_per_request"] == 16384
+    assert speedtest.engine_limits(cmd + " --kv-unified")["ctx_per_request"] == 65536
+    assert speedtest.engine_limits("podman run img", registry_ctx=32768)["ctx_per_request"] == 32768
+
+
+def test_fits():
+    assert speedtest.fits(175000, 8, 262144)
+    assert not speedtest.fits(199000, 8, 196608)
+    assert speedtest.fits(10 ** 6, 8, None), "unknown context: let the server decide"
+
+
+def test_builtin_prompts_are_deterministic_and_sized():
+    a, b = speedtest.builtin_prompt("code_5k"), speedtest.builtin_prompt("code_5k")
+    assert a == b
+    assert speedtest.builtin_prompt("cc_code_1") != speedtest.builtin_prompt("cc_code_2")
+    assert 15000 < len(a) < 19000 and a.rstrip().endswith("no explanation.")
+    assert "pytest" in a and "def " in a
+    p = speedtest.builtin_prompt("prose_31k")
+    assert 110000 < len(p) < 130000 and "essay" in p
+
+
+def test_prompt_dir_overrides_builtin_with_manifest_counts(tmp_path):
+    (tmp_path / "code_5k.txt").write_text("x" * 600)
+    (tmp_path / "manifest.json").write_text(json.dumps({"code_5k": 4991}))
+    p = speedtest.load_prompt("code_5k", [tmp_path])
+    assert p["text"] == "x" * 600 and p["est_tokens"] == 4991 and p["source"] == str(tmp_path)
+    q = speedtest.load_prompt("prose_4k", [tmp_path])
+    assert q["source"] == "builtin-v1" and q["est_tokens"] == len(q["text"]) // 3
+    s1 = speedtest.prompt_set({"code_5k": p, "prose_4k": q})
+    s2 = speedtest.prompt_set({"prose_4k": q, "code_5k": dict(p, text="y")})
+    assert s1["sha"] != s2["sha"] and len(s1["sha"]) == 16
+
+
+def test_unknown_preset_is_refused():
+    with pytest.raises(SwapctlError):
+        speedtest.plan("medium")
+
+
+# ---------------------------------------------------------------- locks
+
+def test_lock_waits_then_times_out(tmp_path):
+    lock = tmp_path / "gpu.lock"
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # another window holds it
+    waits = []
+    try:
+        with pytest.raises(speedtest.LockTimeout):
+            with speedtest.held_locks(str(lock), timeout_s=0.3, poll_s=0.05,
+                                      on_wait=lambda p, w: waits.append(w)):
+                pytest.fail("must not run while the lock is held")
+        assert waits, "progress is reported while waiting"
+        with pytest.raises(speedtest.Cancelled):
+            with speedtest.held_locks(str(lock), timeout_s=10, poll_s=0.05, cancelled=lambda: True):
+                pass
+    finally:
+        os.close(fd)
+
+
+def test_lock_gpu_exclusive_build_shared_and_released(tmp_path):
+    gpu, build = tmp_path / "gpu.lock", tmp_path / "build.lock"
+    other = os.open(build, os.O_WRONLY | os.O_CREAT)
+    fcntl.flock(other, fcntl.LOCK_SH)  # a scoreboard leg also holds build.lock shared
+    try:
+        with speedtest.held_locks(str(gpu), str(build), timeout_s=1, poll_s=0.05):
+            probe = os.open(gpu, os.O_WRONLY)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            b = os.open(build, os.O_WRONLY)
+            with pytest.raises(BlockingIOError):  # a build cannot start
+                fcntl.flock(b, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.close(b)
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released on exit
+        os.close(probe)
+    finally:
+        os.close(other)
+
+
+def test_no_lock_configured_is_a_no_op():
+    with speedtest.held_locks("", ""):
+        pass
+
+
+# ---------------------------------------------------------------- the run, against fakes
+
+@pytest.fixture
+def fake_engine(monkeypatch):
+    rec = SimpleNamespace(ctx_size=65536, speed_history=[], test_results={})
+    calls = {"stream": 0, "prefill": []}
+    monkeypatch.setattr("app.registry.get", lambda mid: rec)
+    monkeypatch.setattr("app.swap_config.load", lambda: {"models": {"m": {
+        "cmd": "/x/gufo serve --sessions 8 llm --model /m/a.gguf --context 65536"}}})
+    monkeypatch.setattr(speedtest, "_running", lambda base: [])
+    monkeypatch.setattr(speedtest, "_engine", lambda mid: {"binary": "/x/gufo", "binary_sha256": "ab" * 32,
+                                                           "cmd_sha256": "cd" * 32, "cmd": "c"})
+
+    def stream(base, model, content, max_tokens, timeout=1800.0):
+        calls["stream"] += 1
+        return {"t0": 0.0, "end": 4.0, "first": 1.0, "last": 4.0, "ttft": 1.0, "decode_tps": 100.0,
+                "prompt_tokens": 3000, "completion_tokens": max_tokens, "usage_reported": True,
+                "finish": "length", "reasoning_chars": 0, "sha": "s", "err": None}
+
+    def prefill(base, model, content, timeout=3600.0):
+        calls["prefill"].append(len(content))
+        return {"wall": 2.0, "e0": 0.0, "e1": 2.0, "prompt_tokens": len(content) // 4,
+                "completion_tokens": 8, "err": None}
+
+    monkeypatch.setattr(speedtest, "stream_chat", stream)
+    monkeypatch.setattr(speedtest, "prefill_call", prefill)
+    monkeypatch.setattr(speedtest.time, "sleep", lambda s: None)
+    return calls
+
+
+def test_full_run_skips_what_does_not_fit_and_reports_progress(fake_engine):
+    seen = []
+    res = speedtest.run("m", "full", progress=seen.append)
+    keys = {r["key"] for r in res["rows"]}
+    assert {"c1_decode_code", "c1_decode_prose", "conc4_agg_decode", "conc8_agg_decode",
+            "prefill_8k_wall", "prefill_31k_wall", "prefill_43k_wall", "ttft_short"} <= keys
+    assert "prefill_175k_wall" not in keys
+    assert [s["case"] for s in res["skipped"]] == ["code_175k"]
+    assert res["limits"]["ctx_per_request"] == 65536 and res["limits"]["sessions"] == 8
+    assert res["thinking"] == {"requested": "off", "reasoning_chars": 0}
+    assert seen[-1]["current"] == seen[-1]["total"] and seen[-1]["percent"] == 100.0
+    # warm-up + 4 C1 + 2 TTFT legs x 4 streams + 3 reps x (4 + 8) streams
+    assert fake_engine["stream"] == 1 + 4 + 8 + 36
+
+
+def test_quick_run_is_c1_c8_and_one_prefill_depth(fake_engine):
+    res = speedtest.run("m", "quick")
+    keys = [r["key"] for r in res["rows"]]
+    assert "conc8_agg_decode" in keys and not any(k.startswith("conc4") for k in keys)
+    assert [k for k in keys if k.endswith("_wall") and k.startswith("prefill")] == ["prefill_31k_wall"]
+    assert len(fake_engine["prefill"]) == 3, "one uncounted warm prefill + 2 counted"
+
+
+def test_run_stops_when_cancelled(fake_engine):
+    with pytest.raises(speedtest.Cancelled):
+        speedtest.run("m", "quick", cancelled=lambda: fake_engine["stream"] >= 2)
+
+
+# ---------------------------------------------------------------- storage
+
+def test_store_caps_runs_keeps_legacy_and_writes_run_file(monkeypatch):
+    legacy = {"backend_id": "vulkan", "test": "gen", "gen_tps": 50.0}
+    rec = SimpleNamespace(speed_history=[legacy] + [{"kind": "speedtest", "i": i} for i in range(20)],
+                          test_results={})
+    saved = []
+    monkeypatch.setattr("app.registry.get", lambda mid: rec)
+    monkeypatch.setattr("app.registry.upsert", saved.append)
+    result = {"kind": "speedtest", "preset": "quick", "rows": [], "headline": {"c1_decode": 150.0},
+              "_records": [{"section": "c1", "case": "code_5k"}], "_samples": []}
+    entry = speedtest.store("m", result, run_id="20261213T000000Z-m-abc")
+    assert "_records" not in entry and entry["run_id"] == "20261213T000000Z-m-abc"
+    runs = speedtest.runs_of(rec)
+    assert len(runs) == speedtest.HISTORY_CAP and runs[-1] is not None and runs[0]["i"] == 1
+    assert rec.speed_history[0] is legacy, "entries of the removed benchmark are left alone"
+    assert speedtest.latest(rec)["headline"]["c1_decode"] == 150.0
+    assert rec.test_results["best_speed"] == 150.0 and saved == [rec]
+    from app import runlog
+    run = runlog.load_run("20261213T000000Z-m-abc")
+    assert run["header"]["test_type"] == "speed" and len(run["questions"]) == 1

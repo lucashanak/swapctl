@@ -119,6 +119,16 @@ class Settings:
     zfs_rewrite_host: str = field(default_factory=lambda: _env("SWAPCTL_ZFS_REWRITE_HOST", ""))
     zfs_dataset: str = field(default_factory=lambda: _env("SWAPCTL_ZFS_DATASET", ""))
     zfs_small_recordsize: str = field(default_factory=lambda: _env("SWAPCTL_ZFS_SMALL_RECORDSIZE", "16K"))
+    # Speed test coordination with other GPU tooling on the same host (flock(1)
+    # compatible). The GPU lock is held exclusively for the whole run and the
+    # build lock shared, so a run never overlaps another measurement window or a
+    # build. Empty = no locking.
+    speed_gpu_lock: str = field(default_factory=lambda: _env("SWAPCTL_SPEED_GPU_LOCK", ""))
+    speed_build_lock: str = field(default_factory=lambda: _env("SWAPCTL_SPEED_BUILD_LOCK", ""))
+    speed_lock_timeout_s: int = field(default_factory=lambda: _env_int("SWAPCTL_SPEED_LOCK_TIMEOUT", 14400))
+    # Colon-separated directories with <case>.txt prompt files (and optionally a
+    # manifest.json of token counts) that replace the built-in speed-test prompts.
+    speed_prompt_dirs: str = field(default_factory=lambda: _env("SWAPCTL_SPEED_PROMPT_DIRS", ""))
 
 
 _DL_SPEED_FILE = Path("/var/lib/swapctl/dl_speed_limit")
