@@ -242,6 +242,11 @@ def test_no_lock_configured_is_a_no_op():
 
 @pytest.fixture
 def fake_engine(monkeypatch):
+    # Host settings (e.g. /etc/swapctl.env on a GPU node) must not leak in: a
+    # configured lock path would make the test wait on the real GPU lock.
+    monkeypatch.setattr(speedtest, "settings", replace(
+        speedtest.settings, speed_gpu_lock="", speed_build_lock="", speed_prompt_dirs="",
+        swap_endpoint="http://127.0.0.1:9"))
     rec = SimpleNamespace(ctx_size=65536, speed_history=[], test_results={})
     calls = {"stream": 0, "prefill": []}
     monkeypatch.setattr("app.registry.get", lambda mid: rec)
