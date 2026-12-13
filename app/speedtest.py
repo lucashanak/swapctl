@@ -782,8 +782,10 @@ def run(model_id: str, preset: str = "quick",
         started_at = _now_iso()
         engine = _engine(model_id)
         report("unloading for an idle reading", advance=False)
-        unloaded = _unload(base, model_id)
-        others_before = [m for m in _running(base) if m != model_id]
+        _unload(base, model_id)
+        running = _running(base)
+        cold = model_id not in running  # also true when it was not loaded to begin with
+        others_before = [m for m in running if m != model_id]
         sensors = Sensors()
         idle = sensors.idle()
         sensors.start()
@@ -795,7 +797,7 @@ def run(model_id: str, preset: str = "quick",
             w = stream_chat(base, model_id, _nonce_run("Say hello in five words."), 16, timeout=1800.0)
             if w["err"]:
                 raise SwapctlError(f"warm-up failed: {w['err']}")
-            records.append({"section": "load", "wall": w["end"] - w["t0"], "cold": unloaded,
+            records.append({"section": "load", "wall": w["end"] - w["t0"], "cold": cold,
                             "reasoning_chars": w["reasoning_chars"]})
             report("warm-up done")
             check()
@@ -878,7 +880,7 @@ def run(model_id: str, preset: str = "quick",
         "engine": engine, "limits": limits,
         "prompt_set": prompt_set(prompts),
         "thinking": {"requested": "off", "reasoning_chars": reasoning},
-        "cold_start": unloaded,
+        "cold_start": cold,
         "other_models_running": sorted(set(others_before) | set(others_after)),
         "sensors_available": bool(samples),
         "rows": rows, "headline": headline(rows, records),

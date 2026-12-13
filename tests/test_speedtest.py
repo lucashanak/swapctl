@@ -283,6 +283,7 @@ def test_full_run_skips_what_does_not_fit_and_reports_progress(fake_engine):
     assert [s["case"] for s in res["skipped"]] == ["code_175k"]
     assert res["limits"]["ctx_per_request"] == 65536 and res["limits"]["sessions"] == 8
     assert res["thinking"] == {"requested": "off", "reasoning_chars": 0}
+    assert res["cold_start"] is True, "not loaded before the run = a cold load"
     assert seen[-1]["current"] == seen[-1]["total"] and seen[-1]["percent"] == 100.0
     # warm-up + 4 C1 + 2 TTFT legs x 4 streams + 3 reps x (4 + 8) streams
     assert fake_engine["stream"] == 1 + 4 + 8 + 36
