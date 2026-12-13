@@ -88,7 +88,7 @@ _STYLE = """
 
 
 def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
-    from .. import registry
+    from .. import registry, speedtest
 
     records = registry.list_all()
     rows: list[dict] = []
@@ -101,18 +101,10 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
         if not iq.get("score") and not ag.get("score"):
             continue
 
-        gen = pp = 0.0
-        vram = accept = None
-        for e in (r.speed_history or []):
-            if e.get("test") == "gen":
-                if (e.get("gen_tps") or 0) > gen:
-                    gen = e["gen_tps"]
-                    vram = e.get("vram_peak_mb") or vram
-                    accept = e.get("accept_pct") if e.get("accept_pct") is not None else accept
-            elif e.get("test") == "pp":
-                if (e.get("pp_tps") or 0) > pp:
-                    pp = e["pp_tps"]
-                    vram = e.get("vram_peak_mb") or vram
+        head = (speedtest.latest(r) or {}).get("headline") or {}
+        gen = head.get("c1_decode") or iq.get("decode_tps") or 0.0
+        pp = head.get("prefill_tps") or 0.0
+        vram = head["gtt_peak_gib"] * 1024 if head.get("gtt_peak_gib") else None
 
         cats = {}
         for name, block in (iq.get("categories") or {}).items():
@@ -138,7 +130,6 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
             "gen": gen or None,
             "pp": pp or None,
             "vram": vram,
-            "accept": accept,
             "backend": tr.get("best_backend") or "",
             "cats": cats,
         })

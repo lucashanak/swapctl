@@ -357,6 +357,13 @@ function memSlots(url) {
                 <div class="text-[10px] text-slate-500">56 questions</div>
               </div>
             </label>
+            <label class="flex items-center gap-2 px-3 py-2 rounded bg-slate-900 border border-slate-700 cursor-pointer hover:border-slate-500 has-[:checked]:border-indigo-600 has-[:checked]:bg-indigo-900/20">
+              <input type="checkbox" name="test_type" value="speed" class="accent-indigo-500">
+              <div>
+                <div class="text-sm text-slate-200">Speed</div>
+                <div class="text-[10px] text-slate-500">quick preset</div>
+              </div>
+            </label>
           </div>
         </fieldset>
         <fieldset>
@@ -391,14 +398,10 @@ function memSlots(url) {
   </div>
 </div>
 
-{% if queue_len > 0 or jobs or (bench_state and bench_state.running) %}
+{% if queue_len > 0 or jobs %}
 <div class="mb-4 px-4 py-2 rounded bg-indigo-900/50 border border-indigo-700 text-indigo-200 text-sm"
      hx-get="{{ root_path }}/testing" hx-trigger="every 5s" hx-select="#testing-live" hx-target="#testing-live" hx-swap="outerHTML">
-  {% if bench_state and bench_state.running %}
-    Benchmark running: <span class="font-mono">{{ bench_state.model_id }}</span>
-    {% if bench_state.current_backend %} on <span class="font-mono">{{ bench_state.current_backend }}</span>{% endif %}
-    {% if bench_state.stage %} — {{ bench_state.stage }}{% endif %}
-  {% elif queue_len > 0 %}
+  {% if queue_len > 0 %}
     Testing in progress… {{ queue_len }} job(s) in queue
   {% else %}
     All tests finished.
@@ -419,7 +422,7 @@ function memSlots(url) {
         <th class="px-2 py-2 hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('vram')">VRAM <span x-text="indicator('vram')"></span></th>
         <th class="px-2 py-2 hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('ctx')">Ctx <span x-text="indicator('ctx')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-center cursor-pointer select-none hover:text-slate-200" @click="sort('speed')"><span class="hidden sm:inline">Speed</span><span class="sm:hidden">Spd</span> <span x-text="indicator('speed')"></span></th>
-        <th class="px-1.5 sm:px-2 py-2 text-center hidden sm:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('spec')">Spec <span x-text="indicator('spec')"></span></th>
+        <th class="px-1.5 sm:px-2 py-2 text-center hidden sm:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('conc')" title="aggregate decode with N streams at once (speed test, highest N run)">Conc <span x-text="indicator('conc')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-center cursor-pointer select-none hover:text-slate-200" @click="sort('iq')">IQ <span x-text="indicator('iq')"></span></th>
         <th title="Generation time of the tested model; judge work excluded. Blank = not reconstructable for older runs." class="px-2 py-2 text-center hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('iqdur')">IQ gen time <span x-text="indicator('iqdur')"></span></th>
         <th class="px-2 py-2 text-center hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('suite')" title="tokens generated per second of IQ-suite wall clock — comparable across every model, whether or not the server batches concurrent requests">Suite t/s <span x-text="indicator('suite')"></span></th>
@@ -443,7 +446,7 @@ function memSlots(url) {
           data-ctx="{{ m.ctx_size or 0 }}"
           data-speed="{{ m.best_speed }}"
           data-suite="{{ m.suite_tps or 0 }}"
-          data-spec="{{ m.speed_spec.tg_speed if m.speed_spec else 0 }}"
+          data-conc="{{ (m.speed.headline.conc_agg_decode or 0) if m.speed else 0 }}"
           data-iq="{{ iq_score }}"
           data-iqdur="{{ m.iq_duration or 0 }}"
           data-vram="{{ m.vram_mb or 0 }}"
@@ -477,38 +480,12 @@ function memSlots(url) {
           {{ m.ctx_size or '-' }}{% if m.max_ctx %}<span class="text-slate-500">/{{ m.max_ctx }}</span>{% endif %}
         </td>
         <td class="px-1.5 sm:px-2 py-1.5 text-center whitespace-nowrap">
-          {# Speed from speed_history: latest GEN record for current backend #}
-          {% set ns = namespace(gen_tps=none, backend_label='', tooltip_rows=[]) %}
-          {% if m.speed_history %}
-            {# Find latest gen record for current backend #}
-            {% for entry in m.speed_history | reverse %}
-              {% if entry.test == 'gen' and entry.backend_id == m.current_backend_id and ns.gen_tps is none %}
-                {% set ns.gen_tps = entry.gen_tps %}
-                {% set ns.backend_label = entry.backend_id %}
-              {% endif %}
-            {% endfor %}
-            {# Fallback: no record for current backend → show latest gen of any backend #}
-            {% if ns.gen_tps is none %}
-              {% for entry in m.speed_history | reverse %}
-                {% if entry.test == 'gen' and ns.gen_tps is none %}
-                  {% set ns.gen_tps = entry.gen_tps %}
-                  {% set ns.backend_label = entry.backend_id %}
-                {% endif %}
-              {% endfor %}
-            {% endif %}
-            {# Build per-backend summary for tooltip #}
-            {% set seen_backends = namespace(ids=[]) %}
-            {% for entry in m.speed_history | reverse %}
-              {% if entry.backend_id not in seen_backends.ids %}
-                {% set seen_backends.ids = seen_backends.ids + [entry.backend_id] %}
-              {% endif %}
-            {% endfor %}
-          {% endif %}
-          {% if ns.gen_tps %}
+          {% if m.speed and m.speed.headline.c1_decode %}
+            {% set h = m.speed.headline %}
             <span class="font-mono" data-color="speed"
-                  title="gen t/s ({{ ns.backend_label }}){% if m.speed_history %} | {{ m.speed_history | length }} history records{% endif %}">
-              {{ ns.gen_tps }} <span class="text-slate-500 text-[9px] sm:text-[10px]">t/s</span>
-              <span class="text-[8px] ml-0.5 px-0.5 rounded bg-emerald-900/60 text-emerald-300 hidden sm:inline">{{ ns.backend_label }}</span>
+                  title="C1 decode, median over code + prose ({{ m.speed.preset }} speed test {{ m.speed.tested_at[:16].replace('T', ' ') }}){% for r in m.speed.rows %}&#10;{{ r.label }}: {{ r.text }}{% endfor %}">
+              {{ h.c1_decode }} <span class="text-slate-500 text-[9px] sm:text-[10px]">t/s</span>
+              <span class="text-[8px] ml-0.5 px-0.5 rounded bg-emerald-900/60 text-emerald-300 hidden sm:inline">{{ m.speed.preset }}</span>
             </span>
           {% elif m.speed_from_iq %}
             {# No benchmark record, but the IQ run measured decode on every
@@ -529,10 +506,11 @@ function memSlots(url) {
           {% else %}<span class="text-slate-500">—</span>{% endif %}
         </td>
         <td class="px-1.5 sm:px-2 py-1.5 text-center whitespace-nowrap hidden sm:table-cell">
-          {% if m.speed_spec %}
-            <span class="font-mono" data-color="spec"
-                  title="{% for k,v in m.speed_spec.tests.items() %}{{ k }}: {{ v.tg }} t/s {% endfor %}">
-              {{ m.speed_spec.tg_speed }} <span class="text-slate-500 text-[10px]">t/s</span>
+          {% if m.speed and m.speed.headline.conc_agg_decode %}
+            <span class="font-mono" data-color="conc"
+                  title="C{{ m.speed.headline.conc_level }} aggregate decode ({{ m.speed.preset }} speed test)">
+              {{ m.speed.headline.conc_agg_decode }} <span class="text-slate-500 text-[10px]">t/s</span>
+              <span class="text-[8px] text-slate-500">C{{ m.speed.headline.conc_level }}</span>
             </span>
           {% else %}<span class="text-slate-500">—</span>{% endif %}
         </td>
@@ -575,8 +553,10 @@ function memSlots(url) {
             <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"intelligence","only_failed":"true"}' hx-swap="none"
                     class="px-1.5 py-1 sm:py-0.5 rounded bg-fuchsia-900 hover:bg-fuchsia-800 text-fuchsia-200 min-h-[28px] sm:min-h-0" title="Re-run only previously failed questions">IQ↻</button>
             {% endif %}
-            <a href="{{ root_path }}/benchmark?model={{ m.model_id }}"
-                    class="px-1.5 py-1 sm:py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 text-indigo-200 min-h-[28px] sm:min-h-0 inline-block" title="Open benchmark page (model preselected)">Bench</a>
+            <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"speed","preset":"quick"}' hx-swap="none"
+                    class="px-1.5 py-1 sm:py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 text-indigo-200 min-h-[28px] sm:min-h-0" title="Quick speed test (~3-5 min): C1 decode, C8, 31K prefill">Spd</button>
+            <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"speed","preset":"full"}' hx-swap="none"
+                    class="px-1.5 py-1 sm:py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 text-indigo-200 min-h-[28px] sm:min-h-0" title="Full speed test: C1, C4/C8, TTFT under a 43K prefill, prefill 8K-175K, memory and energy">Spd+</button>
             <button type="button" @click="detailOpen = true"
                     class="px-1.5 py-1 sm:py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-300 min-h-[28px] sm:min-h-0" title="Model detail">&#8943;</button>
           </div>
@@ -770,65 +750,8 @@ function memSlots(url) {
 
               {# --- Results tab --- #}
               <div x-show="tab === 'results'" class="p-5 text-left space-y-2">
-                {% if m.speed_vulkan %}
-                <div class="text-xs px-3 py-1.5 rounded bg-slate-900 border border-slate-700">
-                  <div class="flex justify-between items-center">
-                    <span>Vulkan</span>
-                    <span>
-                      <span class="font-mono">tg {{ m.speed_vulkan.tg_speed }}</span>
-                      <span class="text-slate-500 mx-1">·</span>
-                      <span class="font-mono">pp {{ m.speed_vulkan.pp_speed }}</span>
-                      <span class="text-slate-500 ml-1">t/s</span>
-                      <button hx-post="{{ root_path }}/api/test/reset/{{ m.model_id }}" hx-vals='{"what":"speed_vulkan"}' hx-swap="none"
-                              @click="detailOpen = false" class="ml-2 text-rose-400 hover:text-rose-300">&times;</button>
-                    </span>
-                  </div>
-                </div>
-                {% endif %}
-                {% if m.speed_hip %}
-                <div class="text-xs px-3 py-1.5 rounded bg-slate-900 border border-slate-700">
-                  <div class="flex justify-between items-center">
-                    <span>ROCm</span>
-                    <span>
-                      <span class="font-mono">tg {{ m.speed_hip.tg_speed }}</span>
-                      <span class="text-slate-500 mx-1">·</span>
-                      <span class="font-mono">pp {{ m.speed_hip.pp_speed }}</span>
-                      <span class="text-slate-500 ml-1">t/s</span>
-                      <button hx-post="{{ root_path }}/api/test/reset/{{ m.model_id }}" hx-vals='{"what":"speed_hip"}' hx-swap="none"
-                              @click="detailOpen = false" class="ml-2 text-rose-400 hover:text-rose-300">&times;</button>
-                    </span>
-                  </div>
-                </div>
-                {% endif %}
-                {% if m.speed_rock %}
-                <div class="text-xs px-3 py-1.5 rounded bg-slate-900 border border-slate-700">
-                  <div class="flex justify-between items-center">
-                    <span>Rock</span>
-                    <span>
-                      <span class="font-mono">tg {{ m.speed_rock.tg_speed }}</span>
-                      <span class="text-slate-500 mx-1">·</span>
-                      <span class="font-mono">pp {{ m.speed_rock.pp_speed }}</span>
-                      <span class="text-slate-500 ml-1">t/s</span>
-                      <button hx-post="{{ root_path }}/api/test/reset/{{ m.model_id }}" hx-vals='{"what":"speed_rock"}' hx-swap="none"
-                              @click="detailOpen = false" class="ml-2 text-rose-400 hover:text-rose-300">&times;</button>
-                    </span>
-                  </div>
-                </div>
-                {% endif %}
-                {% if m.speed_spec %}
-                <div class="text-xs px-3 py-1.5 rounded bg-slate-900 border border-slate-700">
-                  <div class="flex justify-between items-center">
-                    <span>Spec</span>
-                    <span>
-                      <span class="font-mono">tg {{ m.speed_spec.tg_speed }}</span>
-                      <span class="text-slate-500 mx-1">·</span>
-                      <span class="font-mono">pp {{ m.speed_spec.pp_speed }}</span>
-                      <span class="text-slate-500 ml-1">t/s</span>
-                      <button hx-post="{{ root_path }}/api/test/reset/{{ m.model_id }}" hx-vals='{"what":"speed_spec"}' hx-swap="none"
-                              @click="detailOpen = false" class="ml-2 text-rose-400 hover:text-rose-300">&times;</button>
-                    </span>
-                  </div>
-                </div>
+                {% if m.speed %}
+                {% include "partials/speed_result.html" %}
                 {% endif %}
                 {% if m.intelligence %}
                 <div class="flex justify-between items-center text-xs px-3 py-1.5 rounded bg-slate-900 border border-slate-700">
@@ -839,7 +762,7 @@ function memSlots(url) {
                   </span>
                 </div>
                 {% endif %}
-                {% if not m.speed_vulkan and not m.speed_hip and not m.speed_rock and not m.speed_spec and not m.intelligence %}
+                {% if not m.speed and not m.intelligence %}
                 <p class="text-sm text-slate-400">No test results yet.</p>
                 {% else %}
                 <button hx-post="{{ root_path }}/api/test/reset/{{ m.model_id }}" hx-vals='{"what":"all"}' hx-swap="none"
@@ -963,7 +886,7 @@ function memSlots(url) {
         <tr>
           <td class="px-3 py-1.5 font-mono">{{ j.model_id or '' }}</td>
           <td class="px-2 py-1.5">{{ j.test_type }}</td>
-          <td class="px-2 py-1.5">{{ j.backend or '-' }}</td>
+          <td class="px-2 py-1.5">{{ j.preset or j.backend or '-' }}</td>
           <td class="px-2 py-1.5">
             {% if j.status == 'done' %}
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-900 text-emerald-200">done</span>
@@ -979,7 +902,7 @@ function memSlots(url) {
           </td>
           <td class="px-2 py-1.5 text-slate-300">
             {% if j.status == 'done' and j.result %}
-              {% if j.test_type == 'speed' %}{{ j.result.tg_speed }} t/s{% endif %}
+              {% if j.test_type == 'speed' %}{{ (j.result.headline or {}).c1_decode }} t/s C1{% if (j.result.headline or {}).conc_agg_decode %} · {{ j.result.headline.conc_agg_decode }} t/s C{{ j.result.headline.conc_level }}{% endif %}{% endif %}
               {% if j.test_type == 'intelligence' %}{{ j.result.score }}%{% endif %}
             {% elif j.status == 'running' and j.progress %}
               <div class="flex items-center gap-2 flex-wrap">
@@ -987,7 +910,7 @@ function memSlots(url) {
                   <div class="h-full bg-indigo-500" style="width: {{ j.progress.percent }}%"></div>
                 </div>
                 <span class="text-[10px] text-slate-400">
-                  {{ j.progress.current }}/{{ j.progress.total }}
+                  {% if j.progress.step %}{{ j.progress.step }} · {% endif %}{{ j.progress.current }}/{{ j.progress.total }}
                   {% if j.progress.tg_speed %} · {{ j.progress.tg_speed }} t/s{% endif %}
                   {% if j.progress.eta_sec %} · ETA {% if j.progress.eta_sec >= 60 %}{{ (j.progress.eta_sec // 60) }}m {{ (j.progress.eta_sec % 60) }}s{% else %}{{ j.progress.eta_sec }}s{% endif %}{% endif %}
                 </span>
@@ -1043,7 +966,7 @@ function sortTestTable() {
       const tbody = this.$refs.tbody;
       if (!tbody) return;
       const rows = Array.from(tbody.querySelectorAll('tr[data-model]'));
-      const isNum = ['size','speed','spec','iq','iqdur','suite','eff','ctx','vram'].includes(this.col);
+      const isNum = ['size','speed','conc','iq','iqdur','suite','eff','ctx','vram'].includes(this.col);
       const col = this.col, asc = this.asc;
       rows.sort((a, b) => {
         let va = a.dataset[col] || '', vb = b.dataset[col] || '';
@@ -1054,7 +977,7 @@ function sortTestTable() {
         return 0;
       });
       rows.forEach(r => tbody.appendChild(r));
-      colorizeColumns(tbody, [{col:'speed'},{col:'spec'},{col:'iq'},{col:'iqdur',invert:true},{col:'suite'},{col:'eff'}]);
+      colorizeColumns(tbody, [{col:'speed'},{col:'conc'},{col:'iq'},{col:'iqdur',invert:true},{col:'suite'},{col:'eff'}]);
     },
     sort(c) {
       if (this.col === c) { this.asc = !this.asc; } else { this.col = c; this.asc = c === 'model' || c === 'quant'; }

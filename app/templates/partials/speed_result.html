@@ -1,0 +1,48 @@
+{# Latest speed-test run of one model (m.speed) and a short list of earlier ones (m.speed_runs, newest first). #}
+{% set s = m.speed %}
+<div class="text-xs rounded bg-slate-900 border border-slate-700">
+  <div class="flex justify-between items-center px-3 py-1.5 border-b border-slate-700">
+    <span>Speed <span class="text-slate-400">· {{ s.preset }} · {{ s.tested_at[:16].replace('T', ' ') }} UTC · {{ s.duration_s | round | int }} s</span></span>
+    <button hx-post="{{ root_path }}/api/test/reset/{{ m.model_id }}" hx-vals='{"what":"speed"}' hx-swap="none"
+            @click="detailOpen = false" class="ml-2 text-rose-400 hover:text-rose-300" title="delete all speed runs of this model">&times;</button>
+  </div>
+  <table class="w-full text-[11px]">
+    <tbody>
+      {% for r in s.rows %}
+      <tr class="border-b border-slate-800">
+        <td class="px-3 py-0.5 text-slate-300">{{ r.label }}</td>
+        <td class="px-3 py-0.5 text-right font-mono {{ 'text-slate-400' if r.better == 'info' else 'text-emerald-300' }}"
+            title="median [min–max] over {{ r.n }} samples: {{ r['values'] | join(', ') }}">{{ r.text }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="px-3 py-1.5 text-[10px] text-slate-500 space-y-0.5">
+    {% if s.skipped %}<div>skipped: {% for k in s.skipped %}{{ k.case }} ({{ k.reason }}){% if not loop.last %}, {% endif %}{% endfor %}</div>{% endif %}
+    {% if s.errors %}<div class="text-rose-400">errors: {% for e in s.errors[:4] %}{{ e.section }} {{ e.case or ('C' ~ e.n) }}: {{ (e.err or (e.errors ~ ' streams'))[:80] }}{% if not loop.last %}; {% endif %}{% endfor %}</div>{% endif %}
+    {% if s.thinking.reasoning_chars %}<div class="text-amber-400">thinking was requested off but {{ s.thinking.reasoning_chars }} reasoning characters came back: decode numbers include them</div>{% endif %}
+    {% if s.other_models_running %}<div class="text-amber-400">other models loaded during the run: {{ s.other_models_running | join(', ') }}</div>{% endif %}
+    <div class="font-mono break-all" title="{{ s.engine.cmd }}">engine {{ (s.engine.binary_sha256 or '?')[:12] }} · cmd {{ (s.engine.cmd_sha256 or '?')[:12] }}{% if s.engine.version %} · {{ s.engine.version }}{% endif %}</div>
+    <div class="font-mono">prompts {{ s.prompt_set.sha }} · ctx/request {{ s.limits.ctx_per_request or '?' }} · sessions {{ s.limits.sessions or '?' }}{% if s.cold_start %} · cold start{% endif %}{% if not s.sensors_available %} · no GPU sensors{% endif %}</div>
+  </div>
+  {% if m.speed_runs | length > 1 %}
+  <table class="w-full text-[10px] border-t border-slate-700">
+    <thead class="text-slate-500"><tr>
+      <th class="text-left px-3 py-0.5">earlier</th><th class="text-left px-1">preset</th>
+      <th class="text-right px-1">C1</th><th class="text-right px-1">conc</th><th class="text-right px-1">prefill</th>
+      <th class="text-left px-3">engine · prompts</th></tr></thead>
+    <tbody>
+      {% for r in m.speed_runs[1:] %}{% set h = r.headline or {} %}
+      <tr class="border-t border-slate-800 text-slate-400">
+        <td class="px-3 py-0.5 whitespace-nowrap">{{ r.tested_at[:16].replace('T', ' ') }}</td>
+        <td class="px-1">{{ r.preset }}</td>
+        <td class="px-1 text-right font-mono">{{ h.c1_decode or '—' }}</td>
+        <td class="px-1 text-right font-mono">{% if h.conc_agg_decode %}{{ h.conc_agg_decode }} C{{ h.conc_level }}{% else %}—{% endif %}</td>
+        <td class="px-1 text-right font-mono">{% if h.prefill_tps %}{{ h.prefill_tps }} @{{ h.prefill_depth }}{% else %}—{% endif %}</td>
+        <td class="px-3 font-mono">{{ ((r.engine or {}).binary_sha256 or '?')[:8] }}/{{ ((r.engine or {}).cmd_sha256 or '?')[:8] }} · {{ (r.prompt_set or {}).sha[:8] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>

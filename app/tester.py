@@ -1,4 +1,4 @@
-"""Background model testing: speed benchmarks (per-backend) and intelligence scoring."""
+"""Background model testing: intelligence, agentic and speed runs, one queued job at a time."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,6 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,16 +30,6 @@ _jobs: dict[str, dict] = {}
 _queue: list[dict] = []
 _cancelled: set[str] = set()
 _worker_thread: threading.Thread | None = None
-
-
-@dataclass
-class SpeedResult:
-    backend: str
-    tg_speed: float
-    pp_speed: float
-    load_time: int
-    tested_at: str
-    tests: dict = field(default_factory=dict)
 
 
 def _now() -> str:
@@ -169,150 +158,6 @@ def _chat(
                 continue
             resp.raise_for_status()
             return resp.json()
-
-
-_PP512_PROMPT = (
-    "You are a helpful assistant. Analyze the following passage and then write a brief continuation.\n\n"
-    "The history of computing spans several centuries. Charles Babbage designed the Analytical Engine in "
-    "the 1830s, which contained many features of modern computers including arithmetic logic, control flow, "
-    "and memory. Ada Lovelace wrote what is considered the first computer program for this machine. "
-    "In the 1930s and 1940s, Alan Turing formalized the concept of computation with his Turing machine, "
-    "while Claude Shannon showed how Boolean algebra could be used to design digital circuits. "
-    "The first electronic general-purpose computers like ENIAC (1945) filled entire rooms and used vacuum "
-    "tubes. The invention of the transistor at Bell Labs in 1947 revolutionized electronics, leading to "
-    "smaller and more reliable computers. The integrated circuit, developed independently by Jack Kilby "
-    "and Robert Noyce in 1958-1959, allowed multiple transistors on a single chip. Gordon Moore observed "
-    "in 1965 that the number of transistors on a chip doubled approximately every two years, a trend known "
-    "as Moore's Law that has held remarkably well for decades. The development of microprocessors in the "
-    "early 1970s, particularly the Intel 4004 and later the 8080, made personal computing possible. "
-    "The Apple II (1977) and IBM PC (1981) brought computers into homes and offices. The rise of the "
-    "internet in the 1990s connected these machines globally, transforming communication, commerce, and "
-    "culture. Today, computing has expanded to include smartphones, cloud services, artificial intelligence, "
-    "and quantum computing research, continuing the remarkable trajectory that began nearly two centuries ago.\n\n"
-    "Continue this narrative with a focus on recent developments:"
-)
-
-
-def _run_speed_test(model_id: str) -> dict:
-    endpoint = settings.swap_endpoint.rstrip("/")
-    t0 = time.time()
-    _chat(endpoint, model_id, "Say OK", 5)
-    load_time = round(time.time() - t0)
-    t_start = time.time()
-
-    pp_speeds: list[float] = []
-    tg_speeds: list[float] = []
-    runs: list[dict] = []
-
-    for i in range(3):
-        data = _chat(endpoint, model_id, _PP512_PROMPT, 128)
-        timings = data.get("timings", {})
-        pp_n = timings.get("prompt_n", 0)
-        tg_n = timings.get("predicted_n", 0)
-        pp = timings.get("prompt_per_second", 0)
-        tg = timings.get("predicted_per_second", 0)
-        if pp > 0:
-            pp_speeds.append(pp)
-        if tg > 0:
-            tg_speeds.append(tg)
-        runs.append({"pp": round(pp, 1), "tg": round(tg, 1), "pp_n": pp_n, "tg_n": tg_n})
-
-    return {
-        "tg_speed": round(sum(tg_speeds) / len(tg_speeds), 1) if tg_speeds else 0,
-        "pp_speed": round(sum(pp_speeds) / len(pp_speeds), 1) if pp_speeds else 0,
-        "load_time": load_time,
-        "duration": round(time.time() - t_start),
-        "tested_at": _now(),
-        "runs": runs,
-    }
-
-
-_CODE_BLOCK = '''def calculate_tax(income, rate):
-    result = income * rate
-    return result
-
-def calculate_bonus(salary, months):
-    result = salary * months * 0.1
-    return result
-
-def calculate_discount(price, percent):
-    result = price * percent / 100
-    return result
-
-def calculate_interest(principal, rate, years):
-    result = principal * rate * years
-    return result
-
-def calculate_shipping(weight, distance):
-    result = weight * 0.5 + distance * 0.1
-    return result
-
-def calculate_overtime(hours, rate):
-    result = hours * rate * 1.5
-    return result'''
-
-_JSON_SCHEMA = '''[
-  {"id": 1, "name": "Alice Johnson", "email": "alice@example.com", "role": "engineer", "active": true},
-  {"id": 2, "name": "Bob Smith", "email": "bob@example.com", "role": "designer", "active": true},
-  {"id": 3, "name": "Carol White", "email": "carol@example.com", "role": "manager", "active": false},
-  {"id": 4, "name": "David Brown", "email": "david@example.com", "role": "engineer", "active": true},
-  {"id": 5, "name": "Eve Davis", "email": "eve@example.com", "role": "analyst", "active": true}
-]'''
-
-
-def _run_spec_test(model_id: str) -> dict:
-    """Speed test with maximally repetitive prompts for ngram speculation.
-
-    Ngram speculation predicts tokens from patterns in already-generated output.
-    These prompts produce extremely repetitive output where the predictor
-    should achieve high hit rates.
-    """
-    from . import registry as _reg
-    endpoint = settings.swap_endpoint.rstrip("/")
-    rec = _reg.get(model_id)
-    effort = rec.reasoning_effort if rec else ""
-
-    t0 = time.time()
-    _chat(endpoint, model_id, "Say OK", 5)
-    load_time = round(time.time() - t0)
-    t_start = time.time()
-
-    tests_def = [
-        ("numbered_list", "Generate a numbered list from 1 to 100. Each line: 'N. A short random fact about number N.' No introduction, start immediately with '1.'", 3000),
-        ("mult_table", "Print a full multiplication table from 1×1 to 15×15. Format each line as: 'A × B = C'. One result per line. No headers, start immediately.", 3000),
-        ("json_array", f"Generate a JSON array with 40 entries following this exact schema. Only increment the id (6-45) and vary name/email/role. Return ONLY valid JSON:\n\n```json\n{_JSON_SCHEMA}\n```", 4000),
-        ("getters", "Generate Python getter and setter methods for these 15 fields: name, email, age, address, phone, city, country, zipcode, company, title, salary, department, manager, start_date, active. Use @property decorator. No class definition, just the methods.", 4000),
-        ("csv_100", "Generate a CSV with exactly 100 rows of fake employee data. Columns: id,first_name,last_name,email,department,salary,hire_date. Start with the header row, then rows 1-100. No explanation.", 4000),
-    ]
-
-    pp_speeds: list[float] = []
-    tg_speeds: list[float] = []
-    tests: dict = {}
-
-    for name, prompt, max_tokens in tests_def:
-        data = _chat(endpoint, model_id, prompt, max_tokens, timeout=600.0, reasoning_effort=effort)
-        timings = data.get("timings", {})
-        content = ""
-        try:
-            content = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError):
-            pass
-        pp = timings.get("prompt_per_second", 0)
-        tg = timings.get("predicted_per_second", 0)
-        if pp > 0:
-            pp_speeds.append(pp)
-        if tg > 0:
-            tg_speeds.append(tg)
-        tests[name] = {"pp": round(pp, 1), "tg": round(tg, 1), "response": content[:200]}
-
-    return {
-        "tg_speed": round(sum(tg_speeds) / len(tg_speeds), 1) if tg_speeds else 0,
-        "pp_speed": round(sum(pp_speeds) / len(pp_speeds), 1) if pp_speeds else 0,
-        "load_time": load_time,
-        "duration": round(time.time() - t_start),
-        "tested_at": _now(),
-        "tests": tests,
-    }
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
@@ -1447,23 +1292,22 @@ def _update_registry(model_id: str, test_type: str, result: dict, backend: str |
     if rec is None:
         return
 
+    if test_type == "speed":
+        # The run goes onto speed_history (raw requests into a run file); the
+        # job keeps the stored entry only, not the per-request records.
+        from . import speedtest
+        entry = speedtest.store(model_id, result, result.pop("_run_id", ""))
+        result.clear()
+        result.update(entry)
+        head = entry.get("headline") or {}
+        _append_history(model_id, "speed", {"tg_speed": head.get("c1_decode"),
+                                            "duration": entry.get("duration_s"),
+                                            "run_id": entry.get("run_id")}, entry.get("preset"))
+        return
+
     tr = rec.test_results or {}
 
-    if test_type == "speed":
-        key = f"speed_{backend}" if backend else "speed_vulkan"
-        tr[key] = result
-        best_tg = 0
-        best_backend = ""
-        for k in ("speed_vulkan", "speed_hip", "speed_rock"):
-            s = tr.get(k, {})
-            if s.get("tg_speed", 0) > best_tg:
-                best_tg = s["tg_speed"]
-                best_backend = k.replace("speed_", "")
-        tr["best_speed"] = best_tg
-        tr["best_backend"] = best_backend
-    elif test_type == "speed_spec":
-        tr["speed_spec"] = result
-    elif test_type == "agentic":
+    if test_type == "agentic":
         tr["agentic"] = result
     elif test_type == "intelligence":
         tr["intelligence"] = result
@@ -1484,13 +1328,8 @@ def _process_job(job: dict) -> None:
 
     try:
         if test_type == "speed":
-            if backend and backend != _current_backend():
-                _switch_backend(backend)
-            result = _run_speed_test(model_id)
-            _update_registry(model_id, "speed", result, backend or _current_backend())
-        elif test_type == "speed_spec":
-            result = _run_spec_test(model_id)
-            _update_registry(model_id, "speed_spec", result)
+            result = _run_speed(job)
+            _update_registry(model_id, "speed", result)
         elif test_type == "agentic":
             result = _run_agentic_test(model_id, job_id=job.get("job_id", ""))
             _update_registry(model_id, "agentic", result)
@@ -1534,16 +1373,21 @@ def _process_job(job: dict) -> None:
                 job["finished_at"] = _now()
 
 
-def _current_backend() -> str:
-    from .config import get_llama_backend
-    return get_llama_backend()
+def _run_speed(job: dict) -> dict:
+    """Speed test (app.speedtest) with its progress shown on the job."""
+    from . import speedtest
 
+    job_id = job["job_id"]
+    model_id = job["model_id"]
 
-def _switch_backend(backend: str) -> None:
-    from . import swap_config, system
-    swap_config.switch_backend(backend)
-    system.restart_swap()
-    system.wait_swap_healthy(timeout_s=30.0)
+    def progress(p: dict) -> None:
+        with _lock:
+            job["progress"] = p
+
+    result = speedtest.run(model_id, job.get("preset") or "quick", progress=progress,
+                           cancelled=lambda: job_id in _cancelled)
+    result["_run_id"] = runlog.make_run_id(model_id, job_id)
+    return result
 
 
 def _worker_loop() -> None:
@@ -1678,7 +1522,11 @@ def enqueue(
     reference_run: str = "",
     stop_on_diff: bool = False,
     profile: bool = False,
+    preset: str = "",
 ) -> str:
+    if test_type == "speed":
+        from . import speedtest
+        speedtest.plan(preset or "quick")  # unknown preset -> SwapctlError now, not in the worker
     if reference_run:
         if test_type != "intelligence":
             raise SwapctlError("reference_run is only supported for intelligence runs")
@@ -1693,6 +1541,7 @@ def enqueue(
         "reference_run": reference_run,
         "stop_on_diff": stop_on_diff,
         "profile": profile,
+        "preset": (preset or "quick") if test_type == "speed" else "",
         "status": "queued",
         "queued_at": _now(),
         "started_at": None,

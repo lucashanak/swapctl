@@ -66,9 +66,42 @@ code, Czech, …). Thinking mode is auto-detected per model (no manual flag need
 Results include per-question token counts and total duration for effectivity ranking
 (IQ × 0.7 + speed × 0.3).
 
-### Speed benchmark
-Measures generation tokens/sec and time-to-first-token per model. History is
-preserved across restarts.
+### Speed test
+A queued job (button **Spd** / **Spd+** on the Models page, or
+`POST /api/test/run/{model_id}` with `test_type=speed` and `preset=quick|full`)
+that measures a model over HTTP through llama-swap, the way it is served:
+
+| row | quick (~3-5 min) | full |
+|---|---|---|
+| C1 decode, code and prose prompt, 512 tokens | x2 | x2 |
+| prefill wall time, 8 output tokens | 31K x2 | 8K / 31K / 43K / 175K x2 |
+| short-request TTFT while a 43K prompt prefills | | x2 |
+| C4 / C8 aggregate decode, aggregate wall, median TTFT | C8 x2 | C4 + C8 x3 |
+| peak GTT above idle, energy per output token, mean sclk / PPT | yes | yes |
+
+Requests are greedy with thinking off (reasoning that still comes back is
+counted and shown), each starts with a unique nonce so no prefix cache is reused,
+and a warm-up plus one uncounted 31K prefill run first. The model under test is
+unloaded first so the idle memory reading and the load time start cold. Each
+value is the median over the repeats, shown with its range. A prompt that does
+not fit the model's per-request context (gufo `--context` is per session,
+llama-server `-c` is shared by its slots) is skipped and listed as skipped.
+
+Each run is stored on the model's registry record (`speed_history`, last 20)
+with the engine binary sha256, the cmd sha256 and the prompt-set hash, so two
+runs are comparable only when those match; the raw per-request records and the
+sensor series go to a run file. `GET /api/test/speed/{model_id}` returns the
+runs.
+
+Prompts are generated deterministically unless `SWAPCTL_SPEED_PROMPT_DIRS`
+points at directories with `<case>.txt` files (`code_5k`, `prose_4k`,
+`code_8k`, `prose_31k`, `code_43k`, `code_175k`, `cc_code_0..3`,
+`cc_prose_0..3`; an optional `manifest.json` maps case to token count).
+
+When other tooling shares the GPU, set `SWAPCTL_SPEED_GPU_LOCK` and
+`SWAPCTL_SPEED_BUILD_LOCK` to its flock(1) files: a run waits (up to
+`SWAPCTL_SPEED_LOCK_TIMEOUT` seconds) until it can hold the GPU lock exclusively
+and the build lock shared, and keeps both for the whole run.
 
 ### Backend registry / per-model backend switching
 Each model can be assigned a specific llama-swap backend (e.g. `llama-cpp-vulkan`,
@@ -113,6 +146,10 @@ swapctl is configured through environment variables (or `/etc/swapctl.env`):
 | `SWAPCTL_ZFS_REWRITE_HOST` | *(empty, off)* | ssh target that can run `zfs` on the models dataset, e.g. `root@zfs-host` |
 | `SWAPCTL_ZFS_DATASET` | *(empty, off)* | ZFS dataset mounted at `SWAPCTL_MODELS_DIR` |
 | `SWAPCTL_ZFS_SMALL_RECORDSIZE` | `16K` | Record size for files read row by row at decode time |
+| `SWAPCTL_SPEED_GPU_LOCK` | *(empty, off)* | flock file the speed test holds exclusively while it runs |
+| `SWAPCTL_SPEED_BUILD_LOCK` | *(empty, off)* | flock file the speed test holds shared while it runs |
+| `SWAPCTL_SPEED_LOCK_TIMEOUT` | `14400` | Seconds a speed test waits for those locks before failing |
+| `SWAPCTL_SPEED_PROMPT_DIRS` | *(empty, built-in)* | Colon-separated directories with speed-test prompt files |
 
 ### Small ZFS records after download
 

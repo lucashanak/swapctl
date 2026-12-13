@@ -12,7 +12,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import bootstrap, downloader
 from .config import settings
-from .routers import api, auth, benchmark, stt, tts, views, public
+from .routers import api, auth, stt, tts, views, public
 from .routers.api_keys_router import router as api_keys_router
 
 APP_DIR = Path(__file__).resolve().parent
@@ -194,7 +194,6 @@ def create_app() -> FastAPI:
     app.include_router(views.router, prefix=PREFIX)
     app.include_router(public.router, prefix=PREFIX)
     app.include_router(api.router, prefix=PREFIX)
-    app.include_router(benchmark.router, prefix=PREFIX)
     app.include_router(tts.router, prefix=f"{PREFIX}/api")
     app.include_router(stt.router, prefix=f"{PREFIX}/api")
     app.include_router(api_keys_router, prefix=PREFIX)

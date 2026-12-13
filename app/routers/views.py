@@ -470,7 +470,7 @@ def installed(request: Request, refresh: int = 0):
 
 @router.get("/testing", response_class=HTMLResponse)
 def testing(request: Request, refresh: int = 0) -> HTMLResponse:
-    from .. import background, hf_client, registry, swap_config, system, tester
+    from .. import background, hf_client, registry, speedtest, swap_config, system, tester
     from .api import _list_draft_candidates
 
     snap = background.get_snapshot()
@@ -494,27 +494,17 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         tr = r.test_results or {}
         iq = tr.get("intelligence")
         iq_dur = iq_duration(iq) if iq else None
-        spec = tr.get("speed_spec")
         latest = latest_map.get(r.repo_id) if r.repo_id else None
         installed_lm = r.hf_last_modified
 
         current_backend_id = all_backends.get(r.model_id, "")
-        speed_history = list(r.speed_history or [])
+        speed_runs = speedtest.runs_of(r)
+        speed = speed_runs[-1] if speed_runs else None
+        best_speed = ((speed or {}).get("headline") or {}).get("c1_decode") or 0.0
 
-        # Compute best_speed for sorting/effectivity from speed_history (gen records)
-        best_speed = 0.0
-        for entry in speed_history:
-            if entry.get("test") == "gen":
-                tps = entry.get("gen_tps") or 0
-                if tps > best_speed:
-                    best_speed = tps
-
-        # The per-backend speed test was removed (410), so speed_history only
-        # fills for models someone remembered to benchmark and the column read
-        # empty for the rest. An intelligence run measures decode on all ~149
-        # questions anyway, so use its median when nothing better exists: a
-        # ranking that shows intelligence without speed cannot be acted on,
-        # because every choice here trades one for the other.
+        # A model without a speed run still has the IQ run's median decode over
+        # all ~149 questions: a ranking that shows intelligence without speed
+        # cannot be acted on, because every choice here trades one for the other.
         iq_res = (r.test_results or {}).get("intelligence") or {}
         iq_tps = iq_res.get("decode_tps") or 0
         speed_from_iq = not best_speed and bool(iq_tps)
@@ -557,13 +547,13 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
                 latest and installed_lm and latest.isoformat() > installed_lm
             ),
             "loaded": r.model_id in loaded,
-            "speed_history": speed_history,
+            "speed": speed,
+            "speed_runs": speed_runs[-6:][::-1],
             "current_backend_id": current_backend_id,
             "best_speed": best_speed,
             "speed_from_iq": speed_from_iq,
             "speed_batched": speed_batched,
             "suite_tps": suite_tps,
-            "speed_spec": spec,
             "intelligence": iq,
             "iq_duration": iq_dur,
             "agentic": tr.get("agentic"),
@@ -627,7 +617,6 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         request,
         "testing.html",
         {"models": models, "jobs": jobs, "queue_len": tester.queue_length(),
-         "bench_state": __import__("app.benchmark", fromlist=["bench_state"]).bench_state(),
          "active_tab": "models", "iq_categories": iq_categories,
          "draft_candidates": draft_candidates,
          "npu_models": npu_installed, "npu_testing": npu_testing,

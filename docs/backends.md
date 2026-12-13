@@ -139,15 +139,6 @@ ROCM_PATH=/opt/rocm-rock CMAKE_PREFIX_PATH=/opt/rocm-rock cmake -B build-rock \
 - `--threads 8` (lower than default 16) gives ~+3% on MTP — default 16 contends with dispatch thread
 - `-b 2048 -ub 512` recommended by hogeheer guide but our measurements show ~no effect
 
-## Bench logic in swapctl
-
-`app/benchmark.py:auto_bench_backends(model_id)`:
-1. Start with `["vulkan"]` (unless model has baked-in MTP heads where vulkan crashes loading it)
-2. Add every spec-capable backend whose predicate matches (caps contains `mtp`/`draft`/`gemma4-assistant`)
-3. Return list ordered by registry insertion order
-
-Auto mode = bench all returned; Manual mode = bench user-selected from compatible set.
-
 ## Tracking upstream
 
 - **am17an PR #23398** (Gemma 4 MTP) — pending mainline merge; once landed, drop separate vulkan-gemma4-assistant backend and use `vulkan-mtp` + `gemma4-assistant` cap

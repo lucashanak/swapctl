@@ -4,9 +4,11 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app import SwapctlError, speedtest
 
@@ -311,3 +313,70 @@ def test_store_caps_runs_keeps_legacy_and_writes_run_file(monkeypatch):
     from app import runlog
     run = runlog.load_run("20261213T000000Z-m-abc")
     assert run["header"]["test_type"] == "speed" and len(run["questions"]) == 1
+
+
+# ---------------------------------------------------------------- API
+
+@pytest.fixture()
+def authed_client(monkeypatch):
+    import app.main as main_mod
+    import app.routers.auth as auth_mod
+    from app.config import settings
+
+    patched = replace(settings, password="test-pw")
+    monkeypatch.setattr(main_mod, "settings", patched)
+    monkeypatch.setattr(auth_mod, "settings", patched)
+    with TestClient(main_mod.app, base_url="https://testserver", raise_server_exceptions=True) as c:
+        resp = c.post(f"{settings.root_path}/login", data={"password": "test-pw"}, follow_redirects=False)
+        assert resp.status_code in (302, 303), resp.text
+        yield c
+
+
+def test_api_queues_a_speed_run_with_its_preset(authed_client, monkeypatch):
+    from app import tester
+    from app.config import settings
+
+    queued = []
+    monkeypatch.setattr(tester, "_ensure_worker", lambda: None)
+    monkeypatch.setattr(tester, "_queue", [])
+    monkeypatch.setattr(tester, "_jobs", {})
+    orig = tester.enqueue
+    monkeypatch.setattr(tester, "enqueue", lambda *a, **k: queued.append((a, k)) or orig(*a, **k))
+
+    url = f"{settings.root_path}/api/test/run/qwen4-35b-a3b-ud-q4kxl"
+    r = authed_client.post(url, data={"test_type": "speed", "preset": "full"})
+    assert r.status_code == 200, r.text
+    job = tester._jobs[r.json()["job_id"]]
+    assert job["test_type"] == "speed" and job["preset"] == "full" and job["status"] == "queued"
+    assert queued[0][1]["preset"] == "full"
+
+    assert authed_client.post(url, data={"test_type": "speed"}).status_code == 200
+    assert tester._queue[-1]["preset"] == "quick", "quick is the default"
+    r = authed_client.post(url, data={"test_type": "speed", "preset": "medium"})
+    assert r.status_code == 400 and "unknown speed preset" in r.text
+    assert authed_client.post(url, data={"test_type": "bogus"}).status_code == 400
+
+
+def test_api_lists_speed_runs(authed_client, monkeypatch):
+    from app.config import settings
+
+    rec = SimpleNamespace(speed_history=[{"test": "gen"}, {"kind": "speedtest", "preset": "quick"}])
+    monkeypatch.setattr("app.registry.get", lambda mid: rec if mid == "m1" else None)
+    r = authed_client.get(f"{settings.root_path}/api/test/speed/m1")
+    assert r.status_code == 200
+    assert r.json()["runs"] == [{"kind": "speedtest", "preset": "quick"}]
+    assert r.json()["presets"] == ["quick", "full"]
+    assert authed_client.get(f"{settings.root_path}/api/test/speed/nope").status_code == 404
+
+
+def test_result_partial_renders_a_real_run(fake_engine):
+    """The model page renders a stored run: every row, the engine and prompt hashes."""
+    from app.routers.views import templates
+
+    res = {k: v for k, v in speedtest.run("m", "quick").items() if not k.startswith("_")}
+    html = templates.get_template("partials/speed_result.html").render(
+        m={"model_id": "m", "speed": res, "speed_runs": [res, res]}, root_path="")
+    for row in res["rows"]:
+        assert row["label"] in html and row["text"] in html
+    assert "over 2 samples: 100.0, 100.0" in html
+    assert "abababababab" in html and res["prompt_set"]["sha"] in html and "earlier" in html
