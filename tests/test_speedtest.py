@@ -390,3 +390,13 @@ def test_result_partial_renders_a_real_run(fake_engine):
         assert row["label"] in html and row["text"] in html
     assert "over 2 samples: 100.0, 100.0" in html
     assert "abababababab" in html and res["prompt_set"]["sha"] in html and "earlier" in html
+
+
+def test_failed_load_says_what_held_the_gpu(fake_engine, monkeypatch):
+    monkeypatch.setattr(speedtest.Sensors, "idle", lambda self, seconds=1.0: {"gtt": 61.25})
+    monkeypatch.setattr(speedtest, "_running", lambda base: ["other-model"])
+    monkeypatch.setattr(speedtest, "stream_chat", lambda *a, **k: {
+        "t0": 0.0, "end": 1.0, "err": "HTTP 500 upstream command exited prematurely", "reasoning_chars": 0})
+    with pytest.raises(SwapctlError) as e:
+        speedtest.run("m", "quick")
+    assert "exited prematurely" in str(e.value) and "61.2 GiB" in str(e.value) and "other-model" in str(e.value)

@@ -796,7 +796,11 @@ def run(model_id: str, preset: str = "quick",
             report("loading + warm-up", advance=False)
             w = stream_chat(base, model_id, _nonce_run("Say hello in five words."), 16, timeout=1800.0)
             if w["err"]:
-                raise SwapctlError(f"warm-up failed: {w['err']}")
+                # A load that dies at once is usually another process holding
+                # GPU memory (e.g. a server left behind by a killed window).
+                held = f"; GTT in use before the load {idle['gtt']:.1f} GiB" if idle.get("gtt") is not None else ""
+                others = f"; other models loaded: {', '.join(others_before)}" if others_before else ""
+                raise SwapctlError(f"warm-up failed: {w['err'][:300]}{held}{others}")
             records.append({"section": "load", "wall": w["end"] - w["t0"], "cold": cold,
                             "reasoning_chars": w["reasoning_chars"]})
             report("warm-up done")
