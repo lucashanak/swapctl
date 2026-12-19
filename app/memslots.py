@@ -1,10 +1,13 @@
 """Per-model GPU memory and live session slots for the dashboard.
 
 GPU memory per model comes from the amdgpu fdinfo of the server process (found
-via the listening port of the model's proxy URL); process RSS is the fallback.
-Slots come from the llama-server compatible GET /slots, proxied by llama-swap.
-Every upstream call is short-timeout and concurrent so a busy model cannot
-stall the dashboard.
+via the listening port of the model's proxy URL), split per card by drm-pdev:
+on the iGPU VRAM and GTT are the same shared pool, on a discrete card only VRAM
+is the card's own and its GTT is pinned host RAM. Process RSS is shown beside
+it (it holds mmapped tables such as n-gram files). Slots come from the
+llama-server compatible GET /slots and the request counters from GET /metrics,
+both proxied by llama-swap. Every upstream call is short-timeout and concurrent
+so a busy model cannot stall the dashboard.
 """
 from __future__ import annotations
 
@@ -23,33 +26,73 @@ _UNITS = {"": 1, "b": 1, "kib": 1024, "mib": _MIB, "gib": 1024 ** 3}
 _FDINFO_RE = re.compile(r"^drm-(total|memory)-(gtt|vram):\s*(\d+)\s*([A-Za-z]*)\s*$")
 
 
-def parse_fdinfo(texts: list[str]) -> int | None:
-    """Sum amdgpu GTT+VRAM bytes over fdinfo texts, one count per drm-client-id.
-
-    `drm-total-*` (newer kernels) wins over the older `drm-memory-*` of the same
-    pool. None when no text carries any amdgpu memory line."""
-    clients: dict[str, int] = {}
-    found = False
+def parse_fdinfo_devices(texts: list[str]) -> dict[str, dict[str, int]]:
+    """amdgpu fdinfo texts -> {pdev: {"vram": bytes, "gtt": bytes}}, one count
+    per drm-client-id. `drm-total-*` (newer kernels) wins over the older
+    `drm-memory-*` of the same pool. Texts without a pdev go under "?"."""
+    clients: dict[str, tuple[str, dict[str, int]]] = {}
     for idx, text in enumerate(texts):
         if "drm-driver:" in text and "amdgpu" not in text:
             continue
-        client = f"anon{idx}"
+        client, pdev = f"anon{idx}", "?"
         vals: dict[tuple[str, str], int] = {}
         for line in text.splitlines():
             if line.startswith("drm-client-id:"):
                 client = line.split(":", 1)[1].strip()
+                continue
+            if line.startswith("drm-pdev:"):
+                pdev = line.split(":", 1)[1].strip()
                 continue
             m = _FDINFO_RE.match(line.strip())
             if m:
                 vals[(m.group(1), m.group(2))] = int(m.group(3)) * _UNITS.get(m.group(4).lower(), 1)
         if not vals:
             continue
-        found = True
-        total = 0
-        for pool in ("gtt", "vram"):
-            total += vals.get(("total", pool), vals.get(("memory", pool), 0))
-        clients[client] = max(clients.get(client, 0), total)
-    return sum(clients.values()) if found else None
+        pools = {pool: vals.get(("total", pool), vals.get(("memory", pool), 0)) for pool in ("gtt", "vram")}
+        prev = clients.get(client)
+        if prev is None or sum(pools.values()) > sum(prev[1].values()):
+            clients[client] = (pdev, pools)
+    out: dict[str, dict[str, int]] = {}
+    for pdev, pools in clients.values():
+        dev = out.setdefault(pdev, {"vram": 0, "gtt": 0})
+        dev["vram"] += pools["vram"]
+        dev["gtt"] += pools["gtt"]
+    return out
+
+
+def parse_fdinfo(texts: list[str]) -> int | None:
+    """Total amdgpu GTT+VRAM bytes over every card, None without any."""
+    devs = parse_fdinfo_devices(texts)
+    return sum(d["vram"] + d["gtt"] for d in devs.values()) if devs else None
+
+
+_METRIC_KEYS = {
+    # gufo / llama-server
+    "llamacpp:requests_processing": "running",
+    "llamacpp:requests_deferred": "queued",
+    "llamacpp:kv_cache_usage_ratio": "kv_ratio",
+    "llamacpp:tokens_predicted_total": "decoded_total",
+    "llamacpp:prompt_tokens_total": "prompt_total",
+    # Crimson (AMD-Engine): pending is queued + running
+    "amd_engine_requests_pending": "pending",
+    "amd_engine_tokens_predicted_total": "decoded_total",
+    "amd_engine_prompt_tokens_total": "prompt_total",
+}
+
+
+def parse_metrics(text: str) -> dict[str, float]:
+    """The few Prometheus samples the dashboard shows, under neutral names."""
+    out: dict[str, float] = {}
+    for line in (text or "").splitlines():
+        if not line or line[0] == "#" or "{" in line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in _METRIC_KEYS:
+            try:
+                out[_METRIC_KEYS[parts[0]]] = float(parts[1])
+            except ValueError:
+                continue
+    return out
 
 
 def parse_slots(data: object) -> list[dict]:
@@ -114,8 +157,18 @@ def pid_for_port(port: int) -> int | None:
     return None
 
 
-def process_memory(pid: int) -> tuple[int | None, str]:
-    """(bytes, source): amdgpu fdinfo when readable, else RSS, else (None, "")."""
+def _rss_bytes(pid: int) -> int | None:
+    try:
+        for line in (Path("/proc") / str(pid) / "status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def process_devices(pid: int) -> tuple[dict[str, dict[str, int]], int | None]:
+    """({pdev: {"vram", "gtt"}}, RSS bytes) of one server process."""
     texts = []
     try:
         for fd in (Path("/proc") / str(pid) / "fdinfo").iterdir():
@@ -127,30 +180,31 @@ def process_memory(pid: int) -> tuple[int | None, str]:
                 texts.append(t)
     except OSError:
         pass
-    gpu = parse_fdinfo(texts)
-    if gpu is not None:
-        return gpu, "fdinfo"
-    try:
-        for line in (Path("/proc") / str(pid) / "status").read_text().splitlines():
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1]) * 1024, "rss"
-    except (OSError, ValueError, IndexError):
-        pass
+    return parse_fdinfo_devices(texts), _rss_bytes(pid)
+
+
+def process_memory(pid: int) -> tuple[int | None, str]:
+    """(bytes, source): amdgpu fdinfo total when readable, else RSS, else (None, "")."""
+    devs, rss = process_devices(pid)
+    if devs:
+        return sum(d["vram"] + d["gtt"] for d in devs.values()), "fdinfo"
+    if rss is not None:
+        return rss, "rss"
     return None, ""
 
 
 def _kind(cmd: str) -> str:
     if "flm serve" in cmd:
         return "npu"
-    if "gufo" in cmd or "llama-server" in cmd:
+    if "gufo" in cmd or "llama-server" in cmd or "crimson-server" in cmd:
         return "slots"
     return "other"
 
 
-def _memory_for(proxy: str) -> tuple[int | None, str]:
+def _memory_for(proxy: str) -> tuple[dict[str, dict[str, int]], int | None]:
     port = urlparse(proxy or "").port
     pid = pid_for_port(port) if port else None
-    return process_memory(pid) if pid else (None, "")
+    return process_devices(pid) if pid else ({}, None)
 
 
 async def _slots_for(client: httpx.AsyncClient, model_id: str) -> list[dict]:
@@ -164,8 +218,36 @@ async def _slots_for(client: httpx.AsyncClient, model_id: str) -> list[dict]:
         return []
 
 
+async def _metrics_for(client: httpx.AsyncClient, model_id: str) -> dict[str, float]:
+    url = f"{settings.swap_endpoint.rstrip('/')}/upstream/{model_id}/metrics"
+    try:
+        resp = await client.get(url)
+        return parse_metrics(resp.text) if resp.status_code == 200 else {}
+    except httpx.HTTPError:
+        return {}
+
+
 async def _no_slots() -> list[dict]:
     return []
+
+
+async def _no_metrics() -> dict[str, float]:
+    return {}
+
+
+def device_usage(devs: dict[str, dict[str, int]], cards: list[dict]) -> tuple[dict[str, int], int]:
+    """({pci: bytes charged to that card's pool}, pinned host bytes). The iGPU's
+    VRAM and GTT are one shared pool; a discrete card's GTT is host memory."""
+    integrated = {c["pci"]: c["integrated"] for c in cards}
+    on_card: dict[str, int] = {}
+    host = 0
+    for pdev, pools in devs.items():
+        if integrated.get(pdev, True):
+            on_card[pdev] = on_card.get(pdev, 0) + pools["vram"] + pools["gtt"]
+        else:
+            on_card[pdev] = on_card.get(pdev, 0) + pools["vram"]
+            host += pools["gtt"]
+    return on_card, host
 
 
 def aggregate(total_mb: int | None, used_mb: int | None, models: list[dict]) -> dict:
@@ -180,23 +262,46 @@ def aggregate(total_mb: int | None, used_mb: int | None, models: list[dict]) -> 
     }
 
 
-def fit_preview(free_mb: int | None, running: set[str]) -> list[dict]:
-    """Estimated footprint (registry weights + KV reserve) of not-loaded models."""
+def fit_preview(free_mb: int | None, running: set[str],
+                dgpu_free_mb: int | None = None) -> list[dict]:
+    """Estimated footprint (registry weights + KV reserve) of not-loaded models,
+    against the free memory of the card each one runs on."""
     try:
         from . import swap_config
-        sizes = swap_config._model_sizes()
+        blocks = dict(swap_config.load().get("models") or {})
+        sizes = swap_config._model_sizes(blocks)
     except Exception:
         return []
-    out = [{"model_id": mid, "est_mb": b // _MIB,
-            "fits": free_mb is not None and b // _MIB <= free_mb}
-           for mid, b in sizes.items() if mid not in running]
+    out = []
+    for mid, b in sizes.items():
+        if mid in running:
+            continue
+        dgpu = swap_config._is_dgpu_block(blocks.get(mid) or {})
+        free = dgpu_free_mb if dgpu else free_mb
+        out.append({"model_id": mid, "est_mb": b // _MIB, "device": "dgpu" if dgpu else "igpu",
+                    "fits": free is not None and b // _MIB <= free})
     return sorted(out, key=lambda x: x["est_mb"])
 
 
-async def collect() -> dict:
-    from . import system
+def _gpu_pools() -> list[dict]:
+    """Every card with its pool: the iGPU's GTT+VRAM total, a dGPU's VRAM."""
+    from . import gpus, system
 
-    gpu = await asyncio.to_thread(system.gpu_memory_mb)
+    pools = []
+    cards = gpus.cards()
+    for c in cards:
+        if c["integrated"]:
+            mem = system.gpu_memory_mb()
+            pools.append({"pci": c["pci"], "name": "iGPU", "integrated": True,
+                          "total_mb": mem[1] if mem else None, "used_mb": mem[0] if mem else None})
+    for d in gpus.dgpu_status():
+        pools.append({"pci": d["pci"], "name": d["name"], "integrated": False,
+                      "total_mb": d["vram_total_mb"], "used_mb": d["vram_used_mb"]})
+    return cards, pools
+
+
+async def collect() -> dict:
+    cards, pools = await asyncio.to_thread(_gpu_pools)
     base = settings.swap_endpoint.rstrip("/")
     async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT_S) as client:
         try:
@@ -206,20 +311,45 @@ async def collect() -> dict:
                        and isinstance(r.get("model"), str) and r.get("state") in (None, "ready")]
         except (httpx.HTTPError, ValueError, AttributeError):
             running = []
-        mems, slots = await asyncio.gather(
+        slot_kind = [_kind(r.get("cmd") or "") == "slots" for r in running]
+        mems, slots, metrics = await asyncio.gather(
             asyncio.gather(*(asyncio.to_thread(_memory_for, r.get("proxy") or "") for r in running)),
-            asyncio.gather(*(_slots_for(client, r["model"]) if _kind(r.get("cmd") or "") == "slots"
-                             else _no_slots() for r in running)),
+            asyncio.gather(*(_slots_for(client, r["model"]) if k else _no_slots()
+                             for r, k in zip(running, slot_kind))),
+            asyncio.gather(*(_metrics_for(client, r["model"]) if k else _no_metrics()
+                             for r, k in zip(running, slot_kind))),
         )
-    models = [{
-        "model_id": r["model"],
-        "kind": _kind(r.get("cmd") or ""),
-        "mem_mb": (mem or 0) // _MIB,
-        "source": source,
-        "slots": sl,
-    } for r, (mem, source), sl in zip(running, mems, slots)]
-    out = aggregate(gpu[1] if gpu else None, gpu[0] if gpu else None, models)
+    igpu_pci = next((p["pci"] for p in pools if p["integrated"]), None)
+    models = []
+    for r, (devs, rss), sl, met in zip(running, mems, slots, metrics):
+        on_card, host = device_usage(devs, cards)
+        on_card = {k: v for k, v in on_card.items() if v >= _MIB * 64}  # drop idle contexts
+        models.append({
+            "model_id": r["model"],
+            "kind": _kind(r.get("cmd") or ""),
+            "devices": {k: v // _MIB for k, v in on_card.items()},
+            "host_pinned_mb": host // _MIB,
+            "rss_mb": (rss or 0) // _MIB,
+            # back-compat: the iGPU share, or RSS when the process has no GPU memory
+            "mem_mb": (on_card.get(igpu_pci, 0) if devs else (rss or 0)) // _MIB,
+            "source": "fdinfo" if devs else ("rss" if rss else ""),
+            "slots": sl,
+            "metrics": met,
+        })
+    gpus_out = []
+    for p in pools:
+        segs = [m for m in models if p["pci"] in m["devices"]]
+        agg = aggregate(p["total_mb"], p["used_mb"],
+                        [{"mem_mb": m["devices"][p["pci"]], "source": "fdinfo"} for m in segs])
+        gpus_out.append({**p, **agg, "models": [{"model_id": m["model_id"], "mem_mb": m["devices"][p["pci"]]}
+                                                 for m in segs]})
+    ig = next((g for g in gpus_out if g["integrated"]), None)
+    dg = next((g for g in gpus_out if not g["integrated"]), None)
+    out = aggregate(ig["total_mb"] if ig else None, ig["used_mb"] if ig else None,
+                    [m for m in models if m["source"] == "fdinfo"])
+    out["gpus"] = gpus_out
     out["models"] = models
     out["fit"] = await asyncio.to_thread(
-        fit_preview, out["free_mb"], {m["model_id"] for m in models})
+        fit_preview, out["free_mb"], {m["model_id"] for m in models},
+        dg["free_mb"] if dg else None)
     return out

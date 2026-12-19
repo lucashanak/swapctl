@@ -8,16 +8,32 @@ Install as /usr/local/bin/dgpuctl (root). Prints one JSON object.
   dgpuctl get
   dgpuctl set-power-cap <pci> <watts>     # clamped to the card's min..max
   dgpuctl set-dpm <pci> <level>           # never "high"
-  dgpuctl reset <pci>                     # default power cap, dpm auto
+  dgpuctl set-profile <pci> <name>        # pp_power_profile_mode, e.g. COMPUTE
+  dgpuctl set-clocks <pci> <kind> <idx,...|auto>
+                                          # kind: sclk mclk fclk socclk; DPM -> manual
+  dgpuctl set-runtime-pm <pci> on|auto    # auto lets the idle card sleep (BACO)
+  dgpuctl reset <pci>                     # defaults, and forget the saved settings
+  dgpuctl apply                           # re-apply saved settings (boot, re-attach)
+
+Every successful set is saved to /etc/dgpuctl.json under the card's unique_id,
+so `apply` (gpu-map.service, udev on re-attach) restores it.
 """
 import fcntl
 import json
+import re
 import sys
 from pathlib import Path
 
 PCI = Path("/sys/bus/pci/devices")
+STATE = Path("/etc/dgpuctl.json")
 APU_VRAM_MAX = 8 << 30
-DPM_LEVELS = ("auto", "low", "profile_standard", "profile_min_sclk", "profile_min_mclk")
+# Never "high": forcing the max pstate once burned out a mini PC. "manual" only
+# unlocks the level masks below, and those never pin sclk to its top.
+DPM_LEVELS = ("auto", "low", "profile_standard", "profile_min_sclk", "profile_min_mclk", "manual")
+CLOCK_KINDS = ("sclk", "mclk", "fclk", "socclk")
+RUNTIME_PM = ("on", "auto")
+_LEVEL_RE = re.compile(r"^\s*(\w+):\s*(\d+)\s*Mhz\s*(\*)?", re.I)
+_PROFILE_RE = re.compile(r"^\s*(\d+)\s+([A-Z0-9_]+)\s*(\*)?\s*:")
 
 
 def _r(p):
@@ -54,13 +70,88 @@ def find(pci):
     raise SystemExit(json.dumps({"ok": False, "error": f"no discrete AMD GPU at {pci}"}))
 
 
+def card_key(d):
+    return _r(d / "unique_id") or f"{_r(d / 'device')}@{d.name}"
+
+
+def parse_levels(text):
+    """pp_dpm_* text -> [{"idx", "mhz", "active"}]. The sclk sleep row ("S:") is
+    skipped; fine-grained sclk lists its min/max as rows 1 and 2, which the
+    kernel takes as levels 0 and 1, so they are renumbered from 0."""
+    out = []
+    for line in (text or "").splitlines():
+        m = _LEVEL_RE.match(line)
+        if not m or not m.group(1).isdigit():
+            continue
+        out.append({"idx": int(m.group(1)), "mhz": int(m.group(2)), "active": bool(m.group(3))})
+    if out and out[0]["idx"] == 1:
+        for i, lv in enumerate(out):
+            lv["idx"] = i
+    return out
+
+
+def _profile_rows(text):
+    for line in (text or "").splitlines():
+        m = _PROFILE_RE.match(line)
+        if m:
+            yield m.group(1), m.group(2), bool(m.group(3))
+
+
+def parse_profiles(text):
+    rows = list(_profile_rows(text))
+    cur = next((n for _, n, active in rows if active), None)
+    return [n for _, n, _ in rows if n != "CUSTOM"], cur
+
+
+def load_state():
+    try:
+        data = json.loads(STATE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _store(state):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    tmp.replace(STATE)
+
+
+def save(d, **kv):
+    state = load_state()
+    entry = state.setdefault(card_key(d), {})
+    for k, v in kv.items():
+        if v is None:
+            entry.pop(k, None)
+        else:
+            entry[k] = v
+    if not entry:
+        state.pop(card_key(d), None)
+    _store(state)
+
+
+def _watts(hw, f):
+    v = _i(hw / f) if hw else None
+    return round(v / 1e6) if v else None
+
+
 def card_info(d, hw):
-    w = lambda f: round(_i(hw / f) / 1e6) if hw and _i(hw / f) else None
+    def w(f):
+        return _watts(hw, f)
+    profiles, profile = parse_profiles(_r(d / "pp_power_profile_mode"))
     return {
-        "pci": d.name, "device_id": _r(d / "device"),
+        "pci": d.name, "device_id": _r(d / "device"), "key": card_key(d),
         "dpm": _r(d / "power_dpm_force_performance_level"),
         "power_cap_w": w("power1_cap"), "power_cap_min_w": w("power1_cap_min"),
         "power_cap_max_w": w("power1_cap_max"), "power_cap_default_w": w("power1_cap_default"),
+        "profile": profile, "profiles": profiles,
+        "clocks": {k: parse_levels(_r(d / f"pp_dpm_{k}")) for k in CLOCK_KINDS
+                   if (d / f"pp_dpm_{k}").exists()},
+        "runtime_pm": _r(d / "power" / "control"),
+        "runtime_status": _r(d / "power" / "runtime_status"),
+        "fan_mode": {"0": "off", "1": "manual", "2": "auto"}.get(_r(hw / "pwm1_enable") if hw else None),
+        "overdrive": (d / "pp_od_clk_voltage").exists() or (d / "gpu_od").is_dir(),
+        "saved": load_state().get(card_key(d), {}),
     }
 
 
@@ -72,40 +163,151 @@ def write(p, v):
         return f"{p.name}: {e}"
 
 
+def set_power_cap(d, hw, watts):
+    info = card_info(d, hw)
+    lo, hi = info["power_cap_min_w"] or 1, info["power_cap_max_w"]
+    if hi is None or not lo <= watts <= hi:
+        return f"power cap {watts} W outside {lo}..{hi} W"
+    return write(hw / "power1_cap", str(watts * 1_000_000))
+
+
+def set_dpm(d, level):
+    if level not in DPM_LEVELS:
+        return f"invalid level: {level}"
+    return write(d / "power_dpm_force_performance_level", level)
+
+
+def set_profile(d, name):
+    rows = list(_profile_rows(_r(d / "pp_power_profile_mode")))
+    idx = next((i for i, n, _ in rows if n == name and n != "CUSTOM"), None)
+    if idx is None:
+        return f"invalid profile: {name} (one of {', '.join(n for _, n, _ in rows if n != 'CUSTOM')})"
+    return write(d / "pp_power_profile_mode", idx)
+
+
+def parse_mask(kind, spec, levels):
+    """'1,3' -> [1, 3], validated against the card's levels. sclk takes the full
+    range or the minimum only: a top-only sclk mask is DPM 'high' by another name."""
+    try:
+        idx = sorted({int(x) for x in spec.split(",") if x.strip()})
+    except ValueError:
+        return None, f"invalid level list: {spec}"
+    valid = sorted(lv["idx"] for lv in levels)
+    if not idx or not set(idx) <= set(valid):
+        return None, f"{kind} levels must be among {valid}"
+    if kind == "sclk" and idx not in ([valid[0]], valid):
+        return None, "sclk: only the full range or the minimum (never pinned to the top)"
+    return idx, None
+
+
+def set_clocks(d, kind, spec, saved_clocks):
+    """Returns (error, the clock masks to save)."""
+    if kind not in CLOCK_KINDS or not (d / f"pp_dpm_{kind}").exists():
+        return f"invalid clock kind: {kind}", saved_clocks
+    levels = parse_levels(_r(d / f"pp_dpm_{kind}"))
+    clocks = dict(saved_clocks or {})
+    if spec == "auto":
+        clocks.pop(kind, None)
+        if not clocks:
+            return set_dpm(d, "auto"), clocks
+        # Other masks stay in manual mode; this one goes back to every level.
+        return write(d / f"pp_dpm_{kind}", " ".join(str(lv["idx"]) for lv in levels)), clocks
+    idx, err = parse_mask(kind, spec, levels)
+    if err:
+        return err, saved_clocks
+    if _r(d / "power_dpm_force_performance_level") != "manual":
+        err = set_dpm(d, "manual")
+        if err:
+            return err, saved_clocks
+    clocks[kind] = idx
+    return write(d / f"pp_dpm_{kind}", " ".join(map(str, idx))), clocks
+
+
+def apply_saved(d, hw, s):
+    """Re-apply one card's saved settings; returns the errors."""
+    errs = []
+    if s.get("power_cap_w"):
+        errs.append(set_power_cap(d, hw, int(s["power_cap_w"])))
+    if s.get("profile"):
+        errs.append(set_profile(d, s["profile"]))
+    if s.get("clocks"):
+        errs.append(set_dpm(d, "manual"))
+        for kind, idx in s["clocks"].items():
+            levels = parse_levels(_r(d / f"pp_dpm_{kind}"))
+            ok, err = parse_mask(kind, ",".join(map(str, idx)), levels)
+            errs.append(err or write(d / f"pp_dpm_{kind}", " ".join(map(str, ok))))
+    elif s.get("dpm"):
+        errs.append(set_dpm(d, s["dpm"]))
+    if s.get("runtime_pm") in RUNTIME_PM:
+        errs.append(write(d / "power" / "control", s["runtime_pm"]))
+    return [e for e in errs if e]
+
+
+USAGE = ("usage: dgpuctl get | apply | set-power-cap PCI W | set-dpm PCI LEVEL | "
+         "set-profile PCI NAME | set-clocks PCI KIND IDX,..|auto | set-runtime-pm PCI on|auto | reset PCI")
+
+
 def main(argv):
     lock = open("/run/dgpuctl.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     cmd = argv[1] if len(argv) > 1 else "get"
     if cmd == "get":
-        print(json.dumps({"available": True, "levels": DPM_LEVELS,
+        print(json.dumps({"available": True, "levels": DPM_LEVELS, "clock_kinds": CLOCK_KINDS,
                           "cards": [card_info(d, hw) for d, hw in dgpus()]}))
         return 0
+    if cmd == "apply":
+        state, report = load_state(), {}
+        for d, hw in dgpus():
+            if state.get(card_key(d)):
+                report[d.name] = apply_saved(d, hw, state[card_key(d)])
+        ok = not any(report.values())
+        print(json.dumps({"ok": ok, "applied": report}))
+        return 0 if ok else 1
+    if len(argv) < 3:
+        print(json.dumps({"ok": False, "error": USAGE}))
+        return 2
+    d, hw = find(argv[2])
+    saved = load_state().get(card_key(d), {})
     if cmd == "set-power-cap" and len(argv) == 4:
-        d, hw = find(argv[2])
-        info = card_info(d, hw)
         try:
             watts = int(argv[3])
         except ValueError:
             watts = -1
-        lo, hi = info["power_cap_min_w"] or 1, info["power_cap_max_w"]
-        if hi is None or not lo <= watts <= hi:
-            print(json.dumps({"ok": False, "error": f"power cap {argv[3]} W outside {lo}..{hi} W"}))
-            return 1
-        err = write(hw / "power1_cap", str(watts * 1_000_000))
+        err = set_power_cap(d, hw, watts)
+        if not err:
+            save(d, power_cap_w=watts)
     elif cmd == "set-dpm" and len(argv) == 4:
-        d, hw = find(argv[2])
-        if argv[3] not in DPM_LEVELS:
-            print(json.dumps({"ok": False, "error": f"invalid level: {argv[3]}"}))
-            return 1
-        err = write(d / "power_dpm_force_performance_level", argv[3])
+        err = set_dpm(d, argv[3])
+        if not err:
+            save(d, dpm=None if argv[3] == "auto" else argv[3], clocks=None)
+    elif cmd == "set-profile" and len(argv) == 4:
+        err = set_profile(d, argv[3])
+        if not err:
+            save(d, profile=None if argv[3] == "BOOTUP_DEFAULT" else argv[3])
+    elif cmd == "set-clocks" and len(argv) == 5:
+        err, clocks = set_clocks(d, argv[3], argv[4], saved.get("clocks"))
+        if not err:
+            save(d, clocks=clocks or None, dpm=None)
+    elif cmd == "set-runtime-pm" and len(argv) == 4:
+        if argv[3] not in RUNTIME_PM:
+            err = f"invalid runtime pm: {argv[3]}"
+        else:
+            err = write(d / "power" / "control", argv[3])
+            if not err:
+                save(d, runtime_pm=None if argv[3] == "on" else argv[3])
     elif cmd == "reset" and len(argv) == 3:
-        d, hw = find(argv[2])
         info = card_info(d, hw)
-        err = write(d / "power_dpm_force_performance_level", "auto")
-        if not err and info["power_cap_default_w"]:
-            err = write(hw / "power1_cap", str(info["power_cap_default_w"] * 1_000_000))
+        errs = [set_dpm(d, "auto"), write(d / "power" / "control", "on")]
+        if info["power_cap_default_w"]:
+            errs.append(write(hw / "power1_cap", str(info["power_cap_default_w"] * 1_000_000)))
+        if "BOOTUP_DEFAULT" in info["profiles"]:
+            errs.append(set_profile(d, "BOOTUP_DEFAULT"))
+        err = "; ".join(e for e in errs if e) or None
+        state = load_state()
+        state.pop(card_key(d), None)
+        _store(state)
     else:
-        print(json.dumps({"ok": False, "error": "usage: dgpuctl get | set-power-cap PCI W | set-dpm PCI LEVEL | reset PCI"}))
+        print(json.dumps({"ok": False, "error": USAGE}))
         return 2
     print(json.dumps({"ok": err is None, "error": err, "card": card_info(d, hw)}))
     return 0 if err is None else 1

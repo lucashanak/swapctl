@@ -1,0 +1,4 @@
+# Re-apply saved eGPU settings (power cap, profile, clocks) when a discrete AMD card attaches.
+# Install as /etc/udev/rules.d/90-dgpuctl.rules on the host; gpu-map.service also runs
+# `dgpuctl apply` (ExecStartPost) at boot.
+ACTION=="add", SUBSYSTEM=="hwmon", ATTRS{vendor}=="0x1002", ATTRS{mem_info_vram_total}=="?*", RUN+="/usr/bin/systemd-run --no-block --on-active=5 /usr/local/bin/dgpuctl apply"

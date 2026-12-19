@@ -6,6 +6,7 @@ SSH via the `pve2-host` alias, which invokes `tdpctl` (ryzenadj wrapper).
 from __future__ import annotations
 
 import json
+import re
 import logging
 import shutil
 import subprocess
@@ -239,8 +240,16 @@ def set_socket_tdp(
 # ------------------------------------------------------------ discrete GPU
 
 # Same whitelist as the iGPU: never "high" (forcing max pstate once burned out a
-# mini PC); "auto" is what the card runs at by default.
-DGPU_DPM_LEVELS = ["auto", "low", "profile_standard", "profile_min_sclk", "profile_min_mclk"]
+# mini PC); "auto" is what the card runs at by default. "manual" only unlocks the
+# clock masks, and dgpuctl refuses to pin sclk to its top level.
+DGPU_DPM_LEVELS = ["auto", "low", "profile_standard", "profile_min_sclk", "profile_min_mclk", "manual"]
+DGPU_CLOCK_KINDS = ("sclk", "mclk", "fclk", "socclk")
+DGPU_RUNTIME_PM = ("on", "auto")
+# dgpuctl runs through ssh, which hands its arguments to a remote shell: every
+# argument must match one of these before it leaves.
+_PCI_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+_PROFILE_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
+_MASK_RE = re.compile(r"^(auto|\d{1,2}(,\d{1,2}){0,15})$")
 
 
 def _dgpuctl(*args: str, timeout: float = 6.0) -> dict:
@@ -272,14 +281,42 @@ def get_dgpu() -> dict:
     return _dgpuctl("get")
 
 
+def _bad_pci(pci: str) -> dict | None:
+    return None if _PCI_RE.match(pci or "") else {"ok": False, "error": f"invalid PCI address: {pci!r}"}
+
+
 def set_dgpu_power_cap(pci: str, watts: int) -> dict:
-    return _dgpuctl("set-power-cap", pci, str(int(watts)))
+    return _bad_pci(pci) or _dgpuctl("set-power-cap", pci, str(int(watts)))
 
 
 def set_dgpu_dpm(pci: str, level: str) -> dict:
     if level not in DGPU_DPM_LEVELS:
         return {"ok": False, "error": f"invalid level: {level}"}
-    return _dgpuctl("set-dpm", pci, level)
+    return _bad_pci(pci) or _dgpuctl("set-dpm", pci, level)
+
+
+def set_dgpu_profile(pci: str, profile: str) -> dict:
+    if not _PROFILE_RE.match(profile or ""):
+        return {"ok": False, "error": f"invalid profile: {profile!r}"}
+    return _bad_pci(pci) or _dgpuctl("set-profile", pci, profile)
+
+
+def set_dgpu_clocks(pci: str, kind: str, levels: str) -> dict:
+    if kind not in DGPU_CLOCK_KINDS:
+        return {"ok": False, "error": f"invalid clock kind: {kind!r}"}
+    if not _MASK_RE.match(levels or ""):
+        return {"ok": False, "error": f"invalid level list: {levels!r}"}
+    return _bad_pci(pci) or _dgpuctl("set-clocks", pci, kind, levels)
+
+
+def set_dgpu_runtime_pm(pci: str, mode: str) -> dict:
+    if mode not in DGPU_RUNTIME_PM:
+        return {"ok": False, "error": f"invalid runtime pm: {mode!r}"}
+    return _bad_pci(pci) or _dgpuctl("set-runtime-pm", pci, mode)
+
+
+def reset_dgpu(pci: str) -> dict:
+    return _bad_pci(pci) or _dgpuctl("reset", pci)
 
 
 def get_state() -> dict:

@@ -1281,10 +1281,40 @@ def power_dgpu_dpm(request: Request, pci: str = Form(...), level: str = Form(...
     return JSONResponse(result)
 
 
+def _dgpu_result(request: Request, result: dict):
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error") or "dgpuctl failed")
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    return JSONResponse(result)
+
+
+@router.post("/power/dgpu-profile")
+def power_dgpu_profile(request: Request, pci: str = Form(...), profile: str = Form(...)):
+    from .. import power
+    return _dgpu_result(request, power.set_dgpu_profile(pci, profile))
+
+
+@router.post("/power/dgpu-clocks")
+def power_dgpu_clocks(request: Request, pci: str = Form(...), kind: str = Form(...),
+                      levels: list[str] = Form(default=[]), auto: str = Form(default="")):
+    """`levels` arrives once per ticked checkbox; `auto` (or nothing ticked)
+    returns this clock to every level."""
+    from .. import power
+    spec = "auto" if auto or not levels else ",".join(levels)
+    return _dgpu_result(request, power.set_dgpu_clocks(pci, kind, spec))
+
+
+@router.post("/power/dgpu-runtime-pm")
+def power_dgpu_runtime_pm(request: Request, pci: str = Form(...), mode: str = Form(...)):
+    from .. import power
+    return _dgpu_result(request, power.set_dgpu_runtime_pm(pci, mode))
+
+
 @router.post("/power/dgpu-reset")
 def power_dgpu_reset(request: Request, pci: str = Form(...)):
     from .. import power
-    result = power._dgpuctl("reset", pci)
+    result = power.reset_dgpu(pci)
     if not result.get("ok"):
         raise HTTPException(400, result.get("error") or "dgpuctl failed")
     if _is_htmx(request):

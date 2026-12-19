@@ -195,41 +195,67 @@
 {# ── Memory per model + slots ───────────────────────────────── #}
 <div class="bg-slate-800 rounded-lg shadow p-3 sm:p-4 mb-4 sm:mb-6" x-data="memSlots('{{ root_path }}/api/memory-slots')">
   <div class="text-xs uppercase text-slate-400 tracking-wide mb-2">Memory per model</div>
-  <template x-if="d && d.total_mb">
-    <div>
-      <div class="flex h-5 rounded overflow-hidden bg-slate-700">
-        <template x-for="(m, i) in gpuModels()" :key="m.model_id">
-          <div :class="colors[i % colors.length]" :style="'width:' + pct(m.mem_mb) + '%'" :title="m.model_id + ' ' + gib(m.mem_mb)"></div>
-        </template>
-        <div class="bg-slate-500" :style="'width:' + pct(d.other_mb) + '%'" :title="'other/system ' + gib(d.other_mb)"></div>
-      </div>
-      <div class="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-[11px] text-slate-300">
-        <template x-for="(m, i) in gpuModels()" :key="m.model_id">
-          <span><span class="inline-block w-2 h-2 rounded-sm mr-1" :class="colors[i % colors.length]"></span><span class="font-mono" x-text="m.model_id"></span> <span x-text="gib(m.mem_mb)"></span></span>
-        </template>
-        <span><span class="inline-block w-2 h-2 rounded-sm mr-1 bg-slate-500"></span>other/system <span x-text="gib(d.other_mb)"></span></span>
-        <span class="text-slate-500">free <span x-text="gib(d.free_mb)"></span> of <span x-text="gib(d.total_mb)"></span></span>
-      </div>
-    </div>
-  </template>
-  <template x-if="d && !d.total_mb"><div class="text-xs text-slate-500">GPU memory n/a</div></template>
-  <template x-if="d && d.models.length === 0"><div class="text-xs text-slate-500 mt-2">no model loaded</div></template>
-  <template x-for="m in (d ? d.models : [])" :key="m.model_id">
-    <div class="mt-3 flex flex-wrap items-center gap-2">
-      <span class="font-mono text-xs w-64 truncate" x-text="m.model_id"></span>
-      <template x-if="m.source === 'rss'"><span class="text-[10px] text-slate-500" x-text="'RSS ' + gib(m.mem_mb) + ' (not GPU)'"></span></template>
-      <template x-for="s in m.slots" :key="s.id">
-        <span class="text-[10px] px-1.5 py-0.5 rounded font-mono" :class="s.busy ? 'bg-amber-600 text-white animate-pulse' : 'bg-slate-700 text-slate-300'" :title="slotTip(s)" x-text="'#' + s.id"></span>
+  <template x-if="d && d.gpus && d.gpus.length">
+    <div class="space-y-2.5">
+      <template x-for="g in d.gpus" :key="g.pci">
+        <div>
+          <div class="flex justify-between text-[10px] text-slate-400 mb-0.5">
+            <span><span class="text-slate-200" x-text="g.name"></span> <span class="font-mono text-slate-500" x-text="g.pci"></span></span>
+            <span x-show="g.total_mb">free <span x-text="gib(g.free_mb)"></span> of <span x-text="gib(g.total_mb)"></span></span>
+          </div>
+          <template x-if="g.total_mb">
+            <div class="flex h-4 rounded overflow-hidden bg-slate-700">
+              <template x-for="m in g.models" :key="m.model_id">
+                <div :class="color(m.model_id)" :style="'width:' + pct(m.mem_mb, g.total_mb) + '%'" :title="m.model_id + ' ' + gib(m.mem_mb)"></div>
+              </template>
+              <div class="bg-slate-500" :style="'width:' + pct(g.other_mb, g.total_mb) + '%'" :title="'other/system ' + gib(g.other_mb)"></div>
+            </div>
+          </template>
+          <template x-if="!g.total_mb"><div class="text-[10px] text-slate-500">memory n/a</div></template>
+        </div>
       </template>
-      <template x-if="m.slots.length === 0 && m.kind === 'slots'"><span class="text-[10px] text-slate-500">slots unavailable</span></template>
     </div>
   </template>
+  <template x-if="d && (!d.gpus || !d.gpus.length)"><div class="text-xs text-slate-500">GPU memory n/a</div></template>
+  <template x-if="d && d.models.length === 0"><div class="text-xs text-slate-500 mt-2">no model loaded</div></template>
+  <div class="mt-3 space-y-2">
+  <template x-for="m in (d ? d.models : [])" :key="m.model_id">
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-slate-700/60 pt-2">
+      <span class="inline-block w-2 h-2 rounded-sm" :class="color(m.model_id)"></span>
+      <span class="font-mono text-xs w-56 truncate" :title="m.model_id" x-text="m.model_id"></span>
+      <template x-for="(mb, pci) in m.devices" :key="pci">
+        <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 font-mono" :class="isDgpu(pci) ? 'text-fuchsia-300' : 'text-sky-300'"
+              :title="gpuName(pci) + ' ' + pci" x-text="(isDgpu(pci) ? 'dGPU ' : 'iGPU ') + gib(mb)"></span>
+      </template>
+      <span class="text-[10px] text-slate-500" x-show="m.rss_mb" :title="'resident host memory of the server process (mmapped tables included)' + (m.host_pinned_mb ? '; pinned for the dGPU ' + gib(m.host_pinned_mb) : '')" x-text="'RAM ' + gib(m.rss_mb)"></span>
+      <template x-if="rate(m.model_id, 'decode') != null">
+        <span class="text-[10px] font-mono text-emerald-300" title="decode tokens/s over the last poll (all streams)" x-text="rate(m.model_id, 'decode') + ' t/s'"></span>
+      </template>
+      <template x-if="rate(m.model_id, 'prefill') != null">
+        <span class="text-[10px] font-mono text-amber-300" title="prefill tokens/s over the last poll" x-text="'pp ' + rate(m.model_id, 'prefill') + ' t/s'"></span>
+      </template>
+      <template x-if="queued(m) > 0">
+        <span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-900 text-rose-200" title="requests waiting for a slot" x-text="queued(m) + ' queued'"></span>
+      </template>
+      <template x-if="m.metrics && m.metrics.kv_ratio != null && m.metrics.kv_ratio > 0">
+        <span class="text-[10px] text-slate-400" title="KV cache in use" x-text="'KV ' + Math.round(m.metrics.kv_ratio * 100) + '%'"></span>
+      </template>
+      <span class="flex flex-wrap gap-1 w-full sm:w-auto sm:ml-auto">
+        <template x-for="s in m.slots" :key="s.id">
+          <span class="text-[10px] px-1.5 py-0.5 rounded font-mono" :class="s.busy ? 'bg-amber-600 text-white' : 'bg-slate-700 text-slate-400'"
+                :title="slotTip(s)" x-text="slotLabel(m.model_id, s)"></span>
+        </template>
+        <template x-if="m.slots.length === 0 && m.kind === 'slots'"><span class="text-[10px] text-slate-500">slots unavailable</span></template>
+      </span>
+    </div>
+  </template>
+  </div>
   <template x-if="d && d.fit.length">
     <details class="mt-3 text-[11px] text-slate-400">
-      <summary class="cursor-pointer">Fit preview (estimate vs. free memory)</summary>
+      <summary class="cursor-pointer">Fit preview (estimate vs. free memory of its card)</summary>
       <div class="mt-1 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-4">
         <template x-for="f in d.fit" :key="f.model_id">
-          <div class="flex justify-between"><span class="font-mono truncate" x-text="f.model_id"></span><span :class="f.fits ? 'text-emerald-400' : 'text-rose-400'" x-text="gib(f.est_mb)"></span></div>
+          <div class="flex justify-between"><span class="font-mono truncate" x-text="(f.device === 'dgpu' ? '[dGPU] ' : '') + f.model_id"></span><span :class="f.fits ? 'text-emerald-400' : 'text-rose-400'" x-text="gib(f.est_mb)"></span></div>
         </template>
       </div>
     </details>
@@ -239,17 +265,65 @@
 function memSlots(url) {
   return {
     d: window.__memSlots || null,
-    colors: ['bg-sky-500', 'bg-emerald-500', 'bg-fuchsia-500', 'bg-amber-500', 'bg-indigo-500', 'bg-rose-500'],
+    prev: null, rates: {}, slotRates: {},
+    colors: ['bg-sky-500', 'bg-emerald-500', 'bg-fuchsia-500', 'bg-amber-500', 'bg-indigo-500', 'bg-rose-500', 'bg-teal-500', 'bg-lime-500'],
     init() {
       const load = () => fetch(url, {headers: {Accept: 'application/json'}})
-        .then(r => r.json()).then(j => { this.d = window.__memSlots = j; }).catch(() => {});
+        .then(r => r.json()).then(j => { this.track(j); this.d = window.__memSlots = j; }).catch(() => {});
       load();
       // stop polling once the node is gone (page swapped out)
-      const t = setInterval(() => { this.$el.isConnected ? load() : clearInterval(t); }, 3000);
+      const t = setInterval(() => { this.$el.isConnected ? load() : clearInterval(t); }, 2000);
     },
-    gpuModels() { return this.d.models.filter(m => m.source === 'fdinfo'); },
-    pct(mb) { return this.d.total_mb ? Math.min(100, mb / this.d.total_mb * 100) : 0; },
+    // Throughput from counter deltas between polls: per model from /metrics,
+    // per stream (slot) from its decoded-token count.
+    track(j) {
+      const now = performance.now() / 1000, cur = {models: {}, slots: {}};
+      for (const m of j.models || []) {
+        cur.models[m.model_id] = m.metrics || {};
+        for (const s of m.slots || []) cur.slots[m.model_id + '#' + s.id] = s;
+      }
+      if (this.prev) {
+        const dt = now - this.prev.t, rates = {}, slotRates = {};
+        if (dt > 0.2) {
+          for (const [id, met] of Object.entries(cur.models)) {
+            const p = this.prev.models[id] || {};
+            const r = (k) => (met[k] != null && p[k] != null && met[k] >= p[k]) ? Math.round((met[k] - p[k]) / dt) : null;
+            rates[id] = {decode: r('decoded_total'), prefill: r('prompt_total')};
+          }
+          for (const [k, s] of Object.entries(cur.slots)) {
+            const p = this.prev.slots[k];
+            if (s.busy && p && p.busy && s.decoded != null && p.decoded != null && s.decoded >= p.decoded)
+              slotRates[k] = Math.round((s.decoded - p.decoded) / dt);
+          }
+          this.rates = rates; this.slotRates = slotRates;
+        }
+      }
+      this.prev = {t: now, ...cur};
+    },
+    rate(id, k) { const v = (this.rates[id] || {})[k]; return v ? v : null; },
+    queued(m) {
+      const met = m.metrics || {};
+      if (met.queued != null) return met.queued;
+      if (met.pending != null) return Math.max(0, met.pending - (m.slots || []).filter(s => s.busy).length);
+      return 0;
+    },
+    color(id) {
+      const ids = (this.d && this.d.models || []).map(m => m.model_id);
+      const i = ids.indexOf(id);
+      return this.colors[(i < 0 ? 0 : i) % this.colors.length];
+    },
+    isDgpu(pci) { return !!(this.d.gpus || []).find(g => g.pci === pci && !g.integrated); },
+    gpuName(pci) { const g = (this.d.gpus || []).find(g => g.pci === pci); return g ? g.name : pci; },
+    pct(mb, total) { return total ? Math.min(100, mb / total * 100) : 0; },
     gib(mb) { return (mb / 1024).toFixed(1) + ' GiB'; },
+    slotLabel(id, s) {
+      if (!s.busy) return '#' + s.id;
+      const r = this.slotRates[id + '#' + s.id];
+      if (r) return '#' + s.id + ' ' + r + ' t/s';
+      if (s.prompt && s.processed != null && s.processed < s.prompt)
+        return '#' + s.id + ' pp ' + Math.round(s.processed / s.prompt * 100) + '%';
+      return '#' + s.id + ' …';
+    },
     slotTip(s) {
       return 'slot ' + s.id + (s.busy ? ' busy' : ' idle') + '\nprompt ' + (s.prompt ?? '-') +
         ' tok, cached ' + (s.cached ?? '-') + ', decoded ' + (s.decoded ?? '-') +
@@ -329,11 +403,50 @@ function memSlots(url) {
         </select>
         <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
       </form>
+      {% if c.profiles %}
+      <form hx-post="{{ root_path }}/api/power/dgpu-profile" hx-swap="none" class="flex gap-1.5 items-center mt-2 flex-wrap">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <label class="text-[10px] text-slate-400 w-16" title="pp_power_profile_mode: how eagerly the firmware raises clocks">Profile</label>
+        <select name="profile" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] font-mono">
+          {% for p in c.profiles %}<option value="{{ p }}" {% if c.profile == p %}selected{% endif %}>{{ p }}</option>{% endfor %}
+        </select>
+        <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
+      </form>
+      {% endif %}
+      {% set saved_clocks = (c.saved or {}).get('clocks') or {} %}
+      {% for kind, levels in (c.clocks or {}).items() %}{% if levels %}
+      <form hx-post="{{ root_path }}/api/power/dgpu-clocks" hx-swap="none" class="flex gap-1.5 items-center mt-1.5 flex-wrap">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <input type="hidden" name="kind" value="{{ kind }}">
+        <label class="text-[10px] text-slate-400 w-16" title="{% if kind == 'sclk' %}GPU core: full range or minimum only{% else %}allowed DPM levels; ticking any switches DPM to manual{% endif %}">{{ kind }}</label>
+        {% for lv in levels %}
+        <label class="text-[10px] font-mono px-1 rounded {% if lv.active %}bg-sky-900 text-sky-200{% else %}text-slate-300{% endif %}" title="level {{ lv.idx }}{% if lv.active %} (current){% endif %}">
+          <input type="checkbox" name="levels" value="{{ lv.idx }}" class="align-middle" {% if lv.idx in (saved_clocks.get(kind) or []) %}checked{% endif %}>{{ lv.mhz }}</label>
+        {% endfor %}
+        <span class="ml-auto flex gap-1">
+          <button type="submit" class="px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
+          <button type="submit" name="auto" value="1" class="px-1.5 py-0.5 text-[10px] rounded bg-slate-700 hover:bg-slate-600 text-slate-200" title="all levels again">Auto</button>
+        </span>
+      </form>
+      {% endif %}{% endfor %}
+      {% if c.runtime_pm %}
+      <form hx-post="{{ root_path }}/api/power/dgpu-runtime-pm" hx-swap="none" class="flex gap-1.5 items-center mt-2 flex-wrap">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <label class="text-[10px] text-slate-400 w-16" title="auto lets the idle card power down (BACO); experimental behind USB4, a failed wake needs a reset">Idle sleep</label>
+        <select name="mode" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] font-mono">
+          <option value="on" {% if c.runtime_pm == 'on' %}selected{% endif %}>off (always on)</option>
+          <option value="auto" {% if c.runtime_pm == 'auto' %}selected{% endif %}>auto (experimental)</option>
+        </select>
+        <span class="text-[9px] text-slate-500">{{ c.runtime_status }}</span>
+        <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
+      </form>
+      {% endif %}
+      <div class="text-[9px] text-slate-500 mt-1.5">Fan: {{ c.fan_mode or 'n/a' }} (firmware curve){% if not c.overdrive %} · OverDrive off: undervolt, clock limits and fan curve need <span class="font-mono">amdgpu.ppfeaturemask</span> bit 0x4000 and a reboot{% endif %}</div>
       <form hx-post="{{ root_path }}/api/power/dgpu-reset" hx-swap="none" class="mt-2">
         <input type="hidden" name="pci" value="{{ c.pci }}">
         <button type="submit" class="px-2 py-1 text-[10px] rounded bg-slate-700 hover:bg-slate-600 text-slate-200 w-full">Reset to defaults</button>
       </form>
-      <div class="text-[9px] text-slate-500 mt-1">Applied on the host via dgpuctl; resets when the card re-attaches.</div>
+      <div class="text-[9px] text-slate-500 mt-1">Applied on the host via dgpuctl and saved there: re-applied at boot and when the card re-attaches.{% if c.saved %} Saved: <span class="font-mono">{{ c.saved | tojson }}</span>{% endif %}</div>
     </div>
     {% endfor %}
     {% if dg.error %}<div class="text-[10px] text-amber-400">dGPU controls unavailable: {{ dg.error }}</div>{% endif %}
