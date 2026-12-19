@@ -17,8 +17,24 @@ _TDP_SSH_HOST = "pve2-host"
 _TDP_SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
 _TDP_KEYS = ("stapm", "fast", "slow", "apu")
 
-_GPU_DPM_PATH = Path("/sys/class/drm/card0/device/power_dpm_force_performance_level")
-_GPU_OD_PATH = Path("/sys/class/drm/card0/device/pp_od_clk_voltage")
+_NO_GPU = Path("/nonexistent/amdgpu")
+
+
+def _igpu_file(name: str) -> Path:
+    """A sysfs file of the production iGPU. Never card0 by number: with an eGPU
+    attached over OCuLink the discrete card probes first and becomes card0."""
+    from . import gpus
+
+    card = gpus.primary()
+    return card["dev"] / name if card else _NO_GPU / name
+
+
+def _GPU_DPM_PATH_f() -> Path:
+    return _igpu_file("power_dpm_force_performance_level")
+
+
+def _GPU_OD_PATH_f() -> Path:
+    return _igpu_file("pp_od_clk_voltage")
 _CPU_BOOST_PATH = Path("/sys/devices/system/cpu/cpufreq/boost")
 
 DPM_LEVELS = ["auto", "low", "manual", "profile_standard",
@@ -42,17 +58,17 @@ def _write(path: Path, value: str) -> str | None:
 
 
 def get_gpu_dpm() -> str | None:
-    return _read(_GPU_DPM_PATH)
+    return _read(_GPU_DPM_PATH_f())
 
 
 def set_gpu_dpm(level: str) -> str | None:
     if level not in DPM_LEVELS:
         return f"invalid level: {level}"
-    return _write(_GPU_DPM_PATH, level)
+    return _write(_GPU_DPM_PATH_f(), level)
 
 
 def get_gpu_clocks() -> dict | None:
-    text = _read(_GPU_OD_PATH)
+    text = _read(_GPU_OD_PATH_f())
     if not text:
         return None
     out: dict = {"current_min": None, "current_max": None, "range_min": None, "range_max": None}
@@ -98,17 +114,17 @@ def set_gpu_clocks(min_mhz: int, max_mhz: int) -> str | None:
         return f"max_mhz {max_mhz} out of range [{rmin}-{rmax}]"
     if min_mhz > max_mhz:
         return "min_mhz cannot exceed max_mhz"
-    err = _write(_GPU_OD_PATH, f"s 0 {min_mhz}")
+    err = _write(_GPU_OD_PATH_f(), f"s 0 {min_mhz}")
     if err:
         return err
-    err = _write(_GPU_OD_PATH, f"s 1 {max_mhz}")
+    err = _write(_GPU_OD_PATH_f(), f"s 1 {max_mhz}")
     if err:
         return err
-    return _write(_GPU_OD_PATH, "c")
+    return _write(_GPU_OD_PATH_f(), "c")
 
 
 def reset_gpu_clocks() -> str | None:
-    return _write(_GPU_OD_PATH, "r")
+    return _write(_GPU_OD_PATH_f(), "r")
 
 
 def get_cpu_governor() -> str | None:
@@ -220,8 +236,55 @@ def set_socket_tdp(
     return _tdpctl(*args)
 
 
+# ------------------------------------------------------------ discrete GPU
+
+# Same whitelist as the iGPU: never "high" (forcing max pstate once burned out a
+# mini PC); "auto" is what the card runs at by default.
+DGPU_DPM_LEVELS = ["auto", "low", "profile_standard", "profile_min_sclk", "profile_min_mclk"]
+
+
+def _dgpuctl(*args: str, timeout: float = 6.0) -> dict:
+    """Discrete-card settings live on the bare-metal host: inside the LXC the
+    eGPU's sysfs is read-only, and its path changes with the wiring."""
+    if not shutil.which("ssh"):
+        return {"available": False, "error": "ssh client not installed"}
+    try:
+        p = subprocess.run(
+            ["ssh", *_TDP_SSH_OPTS, _TDP_SSH_HOST, "dgpuctl", *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"available": False, "error": f"ssh {_TDP_SSH_HOST} timeout"}
+    except OSError as exc:
+        return {"available": False, "error": str(exc)}
+    try:
+        return json.loads(p.stdout)
+    except json.JSONDecodeError:
+        return {"available": False, "error": (p.stderr or p.stdout or "dgpuctl failed").strip()[:200]}
+
+
+def get_dgpu() -> dict:
+    """Settings of the discrete card(s) from the host; {} without a dGPU."""
+    from . import gpus
+
+    if not any(not c["integrated"] for c in gpus.cards()):
+        return {}
+    return _dgpuctl("get")
+
+
+def set_dgpu_power_cap(pci: str, watts: int) -> dict:
+    return _dgpuctl("set-power-cap", pci, str(int(watts)))
+
+
+def set_dgpu_dpm(pci: str, level: str) -> dict:
+    if level not in DGPU_DPM_LEVELS:
+        return {"ok": False, "error": f"invalid level: {level}"}
+    return _dgpuctl("set-dpm", pci, level)
+
+
 def get_state() -> dict:
     return {
+        "dgpu": get_dgpu(),
         "gpu_dpm": get_gpu_dpm(),
         "gpu_clocks": get_gpu_clocks(),
         "cpu_governor": get_cpu_governor(),

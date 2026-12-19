@@ -58,6 +58,7 @@ def _collect_status() -> dict:
         status["gpu_busy_pct"] = system.gpu_busy_percent()
         status["npu_contexts"] = system.npu_active_contexts()
         status["sensors"] = system.sensors()
+        status["dgpus"] = system.dgpu_status()
         status["swap_active"] = system.is_swap_active()
         status["swap_running"] = system.swap_running_models()
         status["swap_configured"] = system.swap_configured_models()

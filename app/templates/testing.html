@@ -25,6 +25,15 @@
         <span class="text-[10px] sm:text-xs font-mono w-9 sm:w-10 text-right">{{ status.gpu_busy_pct }}%</span>
       </div>
     {% endif %}
+    {% for d in status.dgpus or [] %}{% if d.busy_pct is not none %}
+      <div class="flex items-center gap-1.5 sm:gap-2 mt-1.5" title="{{ d.name }} ({{ d.pci }})">
+        <span class="text-[10px] text-slate-400 w-7 sm:w-8">dGPU</span>
+        <div class="flex-1 h-1.5 sm:h-2 rounded-full bg-slate-700 overflow-hidden">
+          <div class="h-full rounded-full {% if d.busy_pct > 90 %}bg-rose-500{% elif d.busy_pct > 70 %}bg-amber-500{% else %}bg-fuchsia-500{% endif %}" style="width:{{ d.busy_pct }}%"></div>
+        </div>
+        <span class="text-[10px] sm:text-xs font-mono w-9 sm:w-10 text-right">{{ d.busy_pct }}%</span>
+      </div>
+    {% endif %}{% endfor %}
     {% if status.npu_contexts is not none %}
       <div class="flex items-center gap-1.5 sm:gap-2 mt-1.5">
         <span class="text-[10px] text-slate-400 w-7 sm:w-8">NPU</span>
@@ -64,7 +73,7 @@
       {% endif %}
       {% if s.gpu_temp %}
       <div class="flex justify-between">
-        <span class="text-slate-400">GPU</span>
+        <span class="text-slate-400">iGPU</span>
         <span class="font-mono {% if s.gpu_temp > 90 %}text-rose-400{% elif s.gpu_temp > 75 %}text-amber-300{% else %}text-sky-300{% endif %}">{{ s.gpu_temp }}°C</span>
       </div>
       {% endif %}
@@ -102,6 +111,41 @@
       <div class="text-[9px] sm:text-[10px] text-slate-500 mt-1.5 sm:mt-2">RAM: {{ '%.1f' | format(status.ram_used_mb / 1024) }}/{{ '%.0f' | format(status.ram_total_mb / 1024) }} GiB ({{ ram_pct }}%)</div>
     {% endif %}
   </div>
+
+  {% for d in status.dgpus or [] %}
+  <div class="bg-slate-800 rounded-lg shadow p-3 sm:p-4" title="{{ d.card }} · {{ d.pci }}">
+    <div class="text-[10px] sm:text-xs uppercase text-slate-400 tracking-wide flex justify-between gap-1">
+      <span>dGPU</span><span class="normal-case tracking-normal text-slate-500 truncate">{{ d.name }}</span>
+    </div>
+    {% set vpct = (d.vram_used_mb / d.vram_total_mb * 100) | round(0) | int if d.vram_total_mb else 0 %}
+    <div class="text-base sm:text-xl font-semibold mt-1">{{ '%.1f' | format(d.vram_used_mb / 1024) }}<span class="text-slate-400">/</span>{{ '%.0f' | format(d.vram_total_mb / 1024) }} <span class="text-xs text-slate-400">GiB</span></div>
+    <div class="mt-1.5 h-1.5 sm:h-2 rounded-full bg-slate-700 overflow-hidden">
+      <div class="h-full rounded-full {% if vpct > 90 %}bg-rose-500{% elif vpct > 70 %}bg-amber-500{% else %}bg-fuchsia-500{% endif %}" style="width:{{ vpct }}%"></div>
+    </div>
+    <div class="mt-1.5 space-y-0.5 text-[9px] sm:text-[10px]">
+      {% if d.temp_edge is not none %}
+      <div class="flex justify-between"><span class="text-slate-400">Temp</span>
+        <span class="font-mono"><span class="{% if d.temp_edge > 85 %}text-rose-400{% elif d.temp_edge > 70 %}text-amber-300{% else %}text-sky-300{% endif %}">{{ d.temp_edge|round(0)|int }}</span>{% if d.temp_hotspot is not none %}<span class="text-slate-500">/</span><span class="{% if d.temp_hotspot > 100 %}text-rose-400{% elif d.temp_hotspot > 90 %}text-amber-300{% else %}text-slate-300{% endif %}" title="hotspot">{{ d.temp_hotspot|round(0)|int }}</span>{% endif %}{% if d.temp_mem is not none %}<span class="text-slate-500">/</span><span class="{% if d.temp_mem > 95 %}text-rose-400{% elif d.temp_mem > 85 %}text-amber-300{% else %}text-slate-300{% endif %}" title="memory">{{ d.temp_mem|round(0)|int }}</span>{% endif %}°C</span></div>
+      {% endif %}
+      {% if d.power_w is not none %}
+      <div class="flex justify-between"><span class="text-slate-400">Power</span>
+        <span class="font-mono text-slate-200">{{ d.power_w|round(0)|int }}<span class="text-slate-500">/{{ d.power_cap_w or '?' }}</span> W</span></div>
+      {% endif %}
+      {% if d.sclk_mhz is not none %}
+      <div class="flex justify-between"><span class="text-slate-400">Clock</span>
+        <span class="font-mono text-slate-200">{{ d.sclk_mhz }}<span class="text-slate-500">/{{ d.mclk_mhz or '?' }}</span> MHz</span></div>
+      {% endif %}
+      {% if d.fan_rpm is not none %}
+      <div class="flex justify-between"><span class="text-slate-400">Fan</span><span class="font-mono text-slate-200">{{ d.fan_rpm }} rpm</span></div>
+      {% endif %}
+      {% if d.link %}
+      {% set gen = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5}.get(d.link.gts, d.link.gts) %}
+      <div class="flex justify-between" title="slowest link: {{ d.link.pci }}"><span class="text-slate-400">Link</span>
+        <span class="font-mono {% if gen is number and gen < 3 %}text-rose-400{% else %}text-slate-200{% endif %}">{% if d.link.via == 'usb4' %}USB4 · {% endif %}Gen{{ gen }} x{{ d.link.width }}</span></div>
+      {% endif %}
+    </div>
+  </div>
+  {% endfor %}
 
   <div class="bg-slate-800 rounded-lg shadow p-3 sm:p-4">
     <div class="text-[10px] sm:text-xs uppercase text-slate-400 tracking-wide">Disk /models</div>
@@ -261,6 +305,38 @@ function memSlots(url) {
       {% endif %}
     </div>
 
+
+    {% set dg = power.dgpu or {} %}
+    {% for c in dg.cards or [] %}
+    <div class="bg-slate-800 rounded-lg p-3 border border-slate-700">
+      <div class="text-[10px] uppercase text-slate-400 tracking-wide mb-2 flex items-center gap-2">
+        dGPU <span class="text-[9px] text-slate-500 normal-case tracking-normal">· {{ c.pci }}</span>
+      </div>
+      <form hx-post="{{ root_path }}/api/power/dgpu-power-cap" hx-swap="none" class="flex gap-1.5 items-center">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <label class="text-[10px] text-slate-400 w-16">Power cap</label>
+        <input type="number" name="watts" value="{{ c.power_cap_w or '' }}" min="{{ c.power_cap_min_w or 1 }}" max="{{ c.power_cap_max_w or 400 }}" step="1"
+               class="w-16 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono">
+        <span class="text-[9px] text-slate-500">W ({{ c.power_cap_min_w }}–{{ c.power_cap_max_w }}, default {{ c.power_cap_default_w }})</span>
+        <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
+      </form>
+      <form hx-post="{{ root_path }}/api/power/dgpu-dpm" hx-swap="none" class="flex gap-1.5 items-center mt-2 flex-wrap">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <label class="text-[10px] text-slate-400 w-16">DPM</label>
+        <select name="level" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] font-mono">
+          {% for l in dg.levels or [] %}<option value="{{ l }}" {% if c.dpm == l %}selected{% endif %}>{{ l }}</option>{% endfor %}
+          {% if c.dpm and c.dpm not in (dg.levels or []) %}<option value="" selected disabled>{{ c.dpm }}</option>{% endif %}
+        </select>
+        <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
+      </form>
+      <form hx-post="{{ root_path }}/api/power/dgpu-reset" hx-swap="none" class="mt-2">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <button type="submit" class="px-2 py-1 text-[10px] rounded bg-slate-700 hover:bg-slate-600 text-slate-200 w-full">Reset to defaults</button>
+      </form>
+      <div class="text-[9px] text-slate-500 mt-1">Applied on the host via dgpuctl; resets when the card re-attaches.</div>
+    </div>
+    {% endfor %}
+    {% if dg.error %}<div class="text-[10px] text-amber-400">dGPU controls unavailable: {{ dg.error }}</div>{% endif %}
 
     {% set tdp = power.socket_tdp or {} %}
     {% set tdp_cfg = socket_tdp_config or {} %}

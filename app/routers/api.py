@@ -1028,6 +1028,7 @@ def status_json():
     gpu = system.gpu_memory_mb()
     if gpu:
         out["gpu_used_mb"], out["gpu_total_mb"] = gpu
+    out["dgpus"] = system.dgpu_status()
     try:
         out["swap_active"] = system.is_swap_active()
         out["swap_running"] = system.swap_running_models()
@@ -1258,6 +1259,39 @@ def power_gpu_clocks_reset(request: Request):
     return JSONResponse({"ok": True})
 
 
+@router.post("/power/dgpu-power-cap")
+def power_dgpu_power_cap(request: Request, pci: str = Form(...), watts: int = Form(...)):
+    from .. import power
+    result = power.set_dgpu_power_cap(pci, watts)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error") or "dgpuctl failed")
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    return JSONResponse(result)
+
+
+@router.post("/power/dgpu-dpm")
+def power_dgpu_dpm(request: Request, pci: str = Form(...), level: str = Form(...)):
+    from .. import power
+    result = power.set_dgpu_dpm(pci, level)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error") or "dgpuctl failed")
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    return JSONResponse(result)
+
+
+@router.post("/power/dgpu-reset")
+def power_dgpu_reset(request: Request, pci: str = Form(...)):
+    from .. import power
+    result = power._dgpuctl("reset", pci)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error") or "dgpuctl failed")
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    return JSONResponse(result)
+
+
 @router.post("/power/cpu-governor")
 def power_cpu_governor(request: Request, governor: str = Form(...)):
     from .. import power
@@ -1307,8 +1341,8 @@ def power_dump():
         'echo "driver: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver)"; '
         'echo; echo "=== per-core current freq (MHz) ==="; '
         'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do cpu=$(echo $f | sed "s|.*/cpu\\([0-9]*\\)/.*|\\1|"); printf "cpu%s: %d\\n" $cpu $(($(cat $f) / 1000)); done | sort -V; '
-        'echo; echo "=== amdgpu pp_dpm_sclk ==="; cat /sys/class/drm/card0/device/pp_dpm_sclk; '
-        'echo; echo "=== amdgpu gpu_busy_percent ==="; cat /sys/class/drm/card0/device/gpu_busy_percent; '
+        'echo; echo "=== amdgpu pp_dpm_sclk (per card) ==="; for c in /sys/class/drm/card[0-9]*; do echo "$c $(cat $c/device/device)"; cat $c/device/pp_dpm_sclk; done; '
+        'echo; echo "=== amdgpu gpu_busy_percent (per card) ==="; for c in /sys/class/drm/card[0-9]*; do echo "$c $(cat $c/device/device) $(cat $c/device/gpu_busy_percent)"; done; '
         'echo; echo "=== hwmon temps ==="; for h in /sys/class/hwmon/hwmon*; do n=$(cat $h/name 2>/dev/null); for f in $h/temp*_input; do [ -e "$f" ] && printf "%s %s: %s°C\\n" "$n" "$(basename $f)" "$(echo "scale=1; $(cat $f) / 1000" | bc)"; done; done; '
         'echo; echo "=== amdgpu power/voltage ==="; '
         'for h in /sys/class/hwmon/hwmon*; do n=$(cat $h/name 2>/dev/null); [ "$n" = "amdgpu" ] || continue; '

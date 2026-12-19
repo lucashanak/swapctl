@@ -360,6 +360,12 @@ def ryzenadj_limits() -> str:
 # ---------------------------------------------------------------- GPU sampler
 
 def _find_gpu_sysfs() -> dict | None:
+    """The production GPU's sysfs (the iGPU, not an attached eGPU)."""
+    from . import gpus
+
+    card = gpus.primary()
+    if card and card["hwmon"] and (card["dev"] / "pp_dpm_sclk").exists():
+        return {"dev": str(card["dev"]), "hwmon": str(card["hwmon"])}
     for dev in sorted(glob.glob("/sys/class/drm/card*/device")):
         hw = glob.glob(dev + "/hwmon/hwmon*")
         if hw and Path(dev, "pp_dpm_sclk").exists():

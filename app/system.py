@@ -94,35 +94,30 @@ def disk_free_gb(path: Path) -> tuple[int, int]:
 
 
 def _read_amdgpu_sysfs() -> tuple[int, int] | None:
-    """Read GTT pool from amdgpu sysfs. Strix Halo iGPU loads weights into GTT, not VRAM —
-    rocm-smi reports the small UMA framebuffer instead, which is misleading. Returns
-    (used_mb, total_mb) summed over GTT (primary) and VRAM (the small UMA buffer).
+    """Read the production GPU's memory pool from amdgpu sysfs. Strix Halo iGPU loads
+    weights into GTT, not VRAM — rocm-smi reports the small UMA framebuffer instead,
+    which is misleading. Returns (used_mb, total_mb) of GTT (primary) plus VRAM (the
+    small UMA buffer) of the iGPU only: a discrete card has its own VRAM and its GTT
+    is the same host RAM again, so summing every card double-counts (an eGPU made it
+    report ~273 GiB on a 128 GiB box). Without an iGPU the first card is used.
     """
-    base = Path("/sys/class/drm")
-    if not base.exists():
+    from . import gpus
+
+    card = gpus.primary()
+    if card is None:
         return None
-    used_b = 0
-    total_b = 0
+    dev = card["dev"]
+    used_b = total_b = 0
     found = False
-    for card in sorted(base.glob("card*")):
-        dev = card / "device"
-        gtt_total = dev / "mem_info_gtt_total"
-        gtt_used = dev / "mem_info_gtt_used"
-        vram_total = dev / "mem_info_vram_total"
-        vram_used = dev / "mem_info_vram_used"
-        if not gtt_total.exists() and not vram_total.exists():
-            continue
-        try:
-            if gtt_total.exists():
-                total_b += int(gtt_total.read_text().strip())
-                used_b += int(gtt_used.read_text().strip())
+    try:
+        for kind in ("gtt", "vram"):
+            t = dev / f"mem_info_{kind}_total"
+            if t.exists():
+                total_b += int(t.read_text().strip())
+                used_b += int((dev / f"mem_info_{kind}_used").read_text().strip())
                 found = True
-            if vram_total.exists():
-                total_b += int(vram_total.read_text().strip())
-                used_b += int(vram_used.read_text().strip())
-                found = True
-        except (OSError, ValueError):
-            continue
+    except (OSError, ValueError):
+        return None
     if not found:
         return None
     mb = 1024 * 1024
@@ -273,15 +268,16 @@ def cpu_usage_percent() -> float | None:
 
 
 def gpu_busy_percent() -> int | None:
-    """Return iGPU utilization % from amdgpu sysfs."""
-    for card in sorted(Path("/sys/class/drm").glob("card*")):
-        p = card / "device" / "gpu_busy_percent"
-        if p.exists():
-            try:
-                return int(p.read_text().strip())
-            except (OSError, ValueError):
-                continue
-    return None
+    """Return iGPU utilization % from amdgpu sysfs (not a discrete card's)."""
+    from . import gpus
+
+    card = gpus.primary()
+    if card is None:
+        return None
+    try:
+        return int((card["dev"] / "gpu_busy_percent").read_text().strip())
+    except (OSError, ValueError):
+        return None
 
 
 def sensors() -> dict:
@@ -290,6 +286,10 @@ def sensors() -> dict:
     hwmon = Path("/sys/class/hwmon")
     if not hwmon.exists():
         return out
+    from . import gpus
+
+    card = gpus.primary()
+    igpu_hw = card["hwmon"].resolve() if card and card["hwmon"] else None
     for d in sorted(hwmon.iterdir()):
         try:
             name = (d / "name").read_text().strip()
@@ -301,6 +301,9 @@ def sensors() -> dict:
             except (OSError, ValueError):
                 pass
         elif name == "amdgpu":
+            # only the production GPU: with an eGPU the last amdgpu hwmon won
+            if igpu_hw is not None and d.resolve() != igpu_hw:
+                continue
             try:
                 out["gpu_temp"] = round(int((d / "temp1_input").read_text().strip()) / 1000, 1)
             except (OSError, ValueError):
@@ -337,6 +340,16 @@ def sensors() -> dict:
         out["cpu_clock_avg_mhz"] = sum(cpu_freqs) // len(cpu_freqs)
         out["cpu_clock_max_mhz"] = max(cpu_freqs)
     return out
+
+
+def dgpu_status() -> list[dict]:
+    """Discrete GPUs (eGPU): VRAM, load, temps, power, link. Empty without one."""
+    from . import gpus
+
+    try:
+        return gpus.dgpu_status()
+    except Exception:
+        return []
 
 
 def npu_active_contexts() -> int | None:
@@ -504,6 +517,7 @@ __all__ = [
     "is_swap_active",
     "disk_free_gb",
     "gpu_memory_mb",
+    "dgpu_status",
     "swap_configured_models",
     "swap_running_models",
     "swap_loaded_models",
