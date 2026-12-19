@@ -270,7 +270,7 @@ def rebuild_matrix(path: Path | None = None, max_group_size: int = 3) -> None:
         return
 
     declared = [m for m in models_block.keys()
-                if not _is_npu_block(models_block[m])]
+                if not _is_npu_block(models_block[m]) and not _is_dgpu_block(models_block[m])]
     old_matrix = data.get("matrix") or {}
     old_vars = {str(v): str(k) for k, v in (old_matrix.get("vars") or {}).items()}
     old_costs = old_matrix.get("evict_costs") or {}
@@ -332,6 +332,17 @@ def rebuild_matrix(path: Path | None = None, max_group_size: int = 3) -> None:
                 break
             sets_d[f"solo_{shortcuts[m]}_npu"] = f"({shortcuts[m]}) & {any_npu}"
             budget -= len(npu_models)
+    dgpu_models = sorted(m for m in models_block.keys() if _is_dgpu_block(models_block[m]))
+    for m in dgpu_models:
+        old_sc = old_vars.get(m)
+        sc = old_sc if old_sc and old_sc not in used_short else _shortcut_for(m, used_short)
+        shortcuts[m] = sc
+        used_short.add(sc)
+        priorities[m] = (_cost_to_priority(old_costs[old_sc])
+                         if old_sc and old_sc in old_costs else "medium")
+        vars_d[sc] = m
+        costs[sc] = _PRIORITY_TO_COST[priorities[m]]
+    _add_dgpu_twins(sets_d, [shortcuts[m] for m in dgpu_models])
 
     matrix = CommentedMap()
     matrix["vars"] = CommentedMap({k: vars_d[k] for k in sorted(vars_d)})
@@ -1085,6 +1096,7 @@ def set_simple_config(payload: dict) -> None:
 
     declared = list(models_block.keys())
     active = sorted(new_enabled_set & set(declared))
+    dgpu_active = [m for m in active if _is_dgpu_block(models_block[m])]
 
     priorities: dict[str, str] = {}
     for m in declared:
@@ -1102,8 +1114,8 @@ def set_simple_config(payload: dict) -> None:
 
     budget_bytes = settings.gpu_budget_gb * 1024 ** 3
     max_group = int(payload.get("max_group_size", 3) or 3)
-    combos = _auto_generate_combos(active, budget_bytes, max_group,
-                                   models_block=models_block)
+    combos = _auto_generate_combos([m for m in active if m not in dgpu_active],
+                                   budget_bytes, max_group, models_block=models_block)
 
     vars_d = {shortcuts[m]: m for m in active}
     costs = {shortcuts[m]: _PRIORITY_TO_COST[priorities[m]] for m in active}
@@ -1116,6 +1128,9 @@ def set_simple_config(payload: dict) -> None:
         scs = [shortcuts[m] for m in combo]
         name = "combo_" + "_".join(scs)
         sets_d[name] = " & ".join(scs)
+    for m in dgpu_active:
+        del sets_d[f"solo_{shortcuts[m]}"]
+    _add_dgpu_twins(sets_d, [shortcuts[m] for m in dgpu_active])
 
     _validate_matrix(vars_d, costs, sets_d, set(declared))
 
@@ -1545,6 +1560,49 @@ def switch_backend(backend: str, path: Path | None = None) -> int:
 
 NPU_PORT_BASE = 9200
 NPU_MODEL_PREFIX = "npu/"
+
+
+DGPU_MARKER = "SWAPCTL_DEVICE=dgpu"
+
+
+def _is_dgpu_block(block: dict) -> bool:
+    """A model served from a discrete card (eGPU). Its cmd carries the marker as
+    an env assignment, e.g. `env SWAPCTL_DEVICE=dgpu ... crimson-server ...`.
+    It uses none of the iGPU memory budget, so it may run beside any iGPU set."""
+    cmd = block.get("cmd", "") if isinstance(block, dict) else ""
+    return DGPU_MARKER in cmd
+
+
+def _set_expansions(expr: str) -> int:
+    n = 1
+    for grp in re.findall(r"\(([^)]*)\)", expr):
+        n *= max(1, len(grp.split("|")))
+    return n
+
+
+def _add_dgpu_twins(sets_d: dict, dgpu_shortcuts: list[str]) -> None:
+    """Make discrete-card models co-resident with the iGPU fleet.
+
+    Each dGPU model gets its own solo set, and every single-model iGPU set
+    (solo_X and its NPU twin solo_X_npu) gets a twin that adds one dGPU model,
+    so loading a model on the eGPU evicts nothing from the iGPU and vice versa.
+    Combos are not twinned: llama-swap refuses a config past 1000 expansions.
+    One dGPU model at a time (each one wants the whole card).
+    """
+    if not dgpu_shortcuts:
+        return
+    any_d = "(" + " | ".join(dgpu_shortcuts) + ")"
+    base = [k for k in sets_d if k.startswith("solo_")]
+    for sc in dgpu_shortcuts:
+        sets_d[f"solo_{sc}"] = sc
+    total = sum(_set_expansions(v) for v in sets_d.values())
+    for k in sorted(base):
+        expr = sets_d[k]
+        add = _set_expansions(f"({expr}) & {any_d}") if "(" in expr else len(dgpu_shortcuts)
+        if total + add > _COMBO_LIMIT:
+            break
+        sets_d[f"{k}_dgpu"] = (f"{expr} & {any_d}" if "(" in expr else f"({expr}) & {any_d}")
+        total += add
 
 
 def _is_npu_block(block: dict) -> bool:

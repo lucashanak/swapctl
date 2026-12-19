@@ -365,6 +365,52 @@ def test_rebuild_matrix_npu_twins_stay_under_expansion_limit(tmp_path: Path, mon
     assert any(n.endswith("_npu") for n in sets)
 
 
+DGPU_YAML = NPU_YAML + """\
+  crimson-qwen4:
+    cmd: env SWAPCTL_DEVICE=dgpu MESA_VK_DEVICE_SELECT=1002:744c /opt/crimson/crimson-server --port 9170
+    proxy: http://127.0.0.1:9170
+"""
+
+
+def test_rebuild_matrix_lets_dgpu_model_run_beside_any_igpu_set(tmp_path: Path, monkeypatch) -> None:
+    """A model on the eGPU uses no iGPU memory: it joins every single-model iGPU
+    set (and its NPU twin) instead of evicting it, and is never put in a combo."""
+    path = tmp_path / "config.yaml"
+    path.write_text(DGPU_YAML)
+    # a huge size must not matter: the dGPU model is outside the iGPU budget
+    monkeypatch.setattr(swap_config, "_model_sizes", lambda *a, **k: {"crimson-qwen4": 10 ** 15})
+    swap_config.rebuild_matrix(path)
+    mx = swap_config.load(path)["matrix"]
+    sc = {str(m): str(s) for s, m in mx["vars"].items()}
+    x = sc["crimson-qwen4"]
+    assert x in mx["evict_costs"] and mx["sets"][f"solo_{x}"] == x
+    for gpu in ("llama3-8b", "qwen3-4b"):
+        assert mx["sets"][f"solo_{sc[gpu]}_dgpu"] == f"({sc[gpu]}) & ({x})"
+        npu_twin = mx["sets"][f"solo_{sc[gpu]}_npu"]
+        assert mx["sets"][f"solo_{sc[gpu]}_npu_dgpu"] == f"{npu_twin} & ({x})"
+    assert not any(n.startswith("combo_") and x in str(v).split(" & ") for n, v in mx["sets"].items())
+    assert f"solo_{x}_dgpu" not in mx["sets"]
+    # what llama-swap will read back must still validate
+    swap_config._validate_matrix(dict(mx["vars"]), dict(mx["evict_costs"]),
+                                 {k: str(v) for k, v in mx["sets"].items()},
+                                 set(swap_config.load(path)["models"].keys()))
+
+
+def test_dgpu_twins_stop_at_the_expansion_limit(tmp_path: Path, monkeypatch) -> None:
+    models = "".join(
+        f"  m{i}:\n    cmd: /usr/local/bin/llama-server --model /models/m{i}/x.gguf --port {9300 + i}\n"
+        f"    proxy: http://127.0.0.1:{9300 + i}\n" for i in range(60))
+    dg = "  d0:\n    cmd: env SWAPCTL_DEVICE=dgpu /opt/x --port 9500\n    proxy: http://127.0.0.1:9500\n"
+    path = tmp_path / "config.yaml"
+    path.write_text("models:\n" + models + dg)
+    monkeypatch.setattr(swap_config, "_model_sizes", lambda *a, **k: {})
+    monkeypatch.setattr(swap_config, "_COMBO_LIMIT", 100)
+    swap_config.rebuild_matrix(path)
+    sets = swap_config.load(path)["matrix"]["sets"]
+    assert sum(swap_config._set_expansions(str(v)) for v in sets.values()) <= 100
+    assert any(n.endswith("_dgpu") for n in sets)
+
+
 def test_footprint_override_replaces_the_estimate(tmp_path, monkeypatch):
     from app import registry
     recs = [SimpleNamespace(model_id=m, size_bytes=20 * 1024 ** 3, ctx_size=262144)
