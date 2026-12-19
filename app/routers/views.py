@@ -690,7 +690,7 @@ def api_docs(request: Request) -> HTMLResponse:
 
     # The everyday default first, then the hard-work default; qwen3-coder, the old
     # pick, was deleted on 2026-09-23 and left the example pointing at nothing.
-    preferred = ("gufo-ornith-1.5-q6dense", "halogen-flash-next")
+    preferred = ("gufo-ornith-1.5-q6dense", "gufo-flash-next")
     example_model = preferred[0]
     if llm_models:
         example_model = next((m for m in preferred if m in llm_models), llm_models[0])

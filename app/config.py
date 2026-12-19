@@ -264,9 +264,10 @@ def get_judge_model() -> str:
 
 # Used when the model being tested is itself the judge. Grading is a
 # single-shot PASS/FAIL classification, so flash-next's weak spot (multi-turn
-# tool loops) does not apply; halogen serves it with `instruction` 100. It was
-# the llama.cpp copy (qwen3.8-flash-next) until that was deleted on 2026-10-08.
-FALLBACK_JUDGE_MODEL = "halogen-flash-next"
+# tool loops) does not apply. It was the llama.cpp copy (qwen3.8-flash-next)
+# until 2026-10-08, then halogen-flash-next until that was deleted on
+# 2026-12-19; the gufo build serves the same model (IQ 97.3).
+FALLBACK_JUDGE_MODEL = "gufo-flash-next"
 
 
 def judge_model_for(under_test: str | None) -> str:
