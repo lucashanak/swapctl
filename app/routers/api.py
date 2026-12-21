@@ -1350,6 +1350,30 @@ def power_dgpu_runtime_pm(request: Request, pci: str = Form(...), mode: str = Fo
     return _dgpu_result(request, power.set_dgpu_runtime_pm(pci, mode))
 
 
+@router.post("/power/dgpu-od")
+def power_dgpu_od(request: Request, pci: str = Form(...), sclk_max: str = Form(default=""),
+                  mclk_max: str = Form(default=""), vddgfx_offset: str = Form(default="")):
+    """OverDrive: core clock max and memory clock max (MHz), core voltage offset
+    (mV). Empty fields are left as they are; the rest is checked by dgpuctl
+    against the card's live range, applied, and saved for boot."""
+    from .. import power
+    values = {}
+    for key, raw in (("sclk_max", sclk_max), ("mclk_max", mclk_max), ("vddgfx_offset", vddgfx_offset)):
+        if raw.strip():
+            try:
+                values[key] = int(raw.strip())
+            except ValueError:
+                raise HTTPException(400, f"invalid {key}: {raw!r}")
+    return _dgpu_result(request, power.set_dgpu_od(pci, values))
+
+
+@router.post("/power/dgpu-od-reset")
+def power_dgpu_od_reset(request: Request, pci: str = Form(...)):
+    """OverDrive back to the card's stock values, and forget the saved ones."""
+    from .. import power
+    return _dgpu_result(request, power.reset_dgpu_od(pci))
+
+
 @router.post("/power/dgpu-reset")
 def power_dgpu_reset(request: Request, pci: str = Form(...)):
     from .. import power

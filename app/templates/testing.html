@@ -441,6 +441,26 @@ function memSlots(url) {
         <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
       </form>
       {% endif %}
+      {% set od = c.od or {} %}
+      {% set od_saved = (c.saved or {}).get('od') or {} %}
+      {% if od.range %}
+      <form hx-post="{{ root_path }}/api/power/dgpu-od" hx-swap="none" class="mt-2 border-t border-slate-700 pt-2">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <div class="text-[10px] text-slate-400 mb-1" title="pp_od_clk_voltage; values outside the card's range are refused, not clamped">OverDrive <span class="text-[9px] text-slate-500">(empty = unchanged; applied, then saved for boot)</span></div>
+        {% for key, label, unit in [('sclk_max', 'Core max', 'MHz'), ('mclk_max', 'Mem max', 'MHz'), ('vddgfx_offset', 'Core V offset', 'mV')] %}{% if od.range[key] %}
+        <div class="flex gap-1.5 items-center mt-1">
+          <label class="text-[10px] text-slate-400 w-20">{{ label }}</label>
+          <input type="number" name="{{ key }}" placeholder="{{ od[key] }}" min="{{ od.range[key][0] }}" max="{{ od.range[key][1] }}" step="1"
+                 class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono">
+          <span class="text-[9px] text-slate-500">{{ unit }} · now <span class="font-mono text-slate-300">{{ od[key] }}</span> · range {{ od.range[key][0] }}–{{ od.range[key][1] }}{% if key in od_saved %} · saved <span class="font-mono">{{ od_saved[key] }}</span>{% endif %}</span>
+        </div>
+        {% endif %}{% endfor %}
+        <div class="flex gap-1 mt-1.5">
+          <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
+          <button type="button" hx-post="{{ root_path }}/api/power/dgpu-od-reset" hx-swap="none" hx-confirm="Reset OverDrive to stock and forget the saved values?" class="px-1.5 py-0.5 text-[10px] rounded bg-slate-700 hover:bg-slate-600 text-slate-200">Reset to stock</button>
+        </div>
+      </form>
+      {% endif %}
       <div class="text-[9px] text-slate-500 mt-1.5">Fan: {{ c.fan_mode or 'n/a' }} (firmware curve){% if not c.overdrive %} · OverDrive off: undervolt, clock limits and fan curve need <span class="font-mono">amdgpu.ppfeaturemask</span> bit 0x4000 and a reboot{% endif %}</div>
       <form hx-post="{{ root_path }}/api/power/dgpu-reset" hx-swap="none" class="mt-2">
         <input type="hidden" name="pci" value="{{ c.pci }}">

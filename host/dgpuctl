@@ -12,6 +12,9 @@ Install as /usr/local/bin/dgpuctl (root). Prints one JSON object.
   dgpuctl set-clocks <pci> <kind> <idx,...|auto>
                                           # kind: sclk mclk fclk socclk; DPM -> manual
   dgpuctl set-runtime-pm <pci> on|auto    # auto lets the idle card sleep (BACO)
+  dgpuctl set-od <pci> KEY=VALUE...       # OverDrive (pp_od_clk_voltage), keys:
+                                          # sclk_max mclk_max (MHz), vddgfx_offset (mV)
+  dgpuctl reset-od <pci>                  # OverDrive back to stock, and forget it
   dgpuctl reset <pci>                     # defaults, and forget the saved settings
   dgpuctl apply                           # re-apply saved settings (boot, re-attach)
 
@@ -34,6 +37,17 @@ CLOCK_KINDS = ("sclk", "mclk", "fclk", "socclk")
 RUNTIME_PM = ("on", "auto")
 _LEVEL_RE = re.compile(r"^\s*(\w+):\s*(\d+)\s*Mhz\s*(\*)?", re.I)
 _PROFILE_RE = re.compile(r"^\s*(\d+)\s+([A-Z0-9_]+)\s*(\*)?\s*:")
+# OverDrive on SMU13 (RDNA3), Documentation/gpu/amdgpu/thermal: "s 1 <MHz>" and
+# "m 1 <MHz>" stage the sclk / mclk maximum, "vo <mV>" the voltage offset on the
+# whole v/f curve, "c" commits the staged table, "r" restores the boot table.
+OD_FILE = "pp_od_clk_voltage"
+OD_CMDS = {"sclk_max": "s 1 {}", "mclk_max": "m 1 {}", "vddgfx_offset": "vo {}"}
+# the lower bound each maximum may not cross (the card's current minimum)
+_OD_FLOOR = {"sclk_max": "sclk_min", "mclk_max": "mclk_min"}
+_OD_RANGE_KEYS = {"SCLK": "sclk_max", "MCLK": "mclk_max", "VDDGFX_OFFSET": "vddgfx_offset"}
+_OD_ROW_RE = re.compile(r"^(\d+):\s*(\d+)\s*mhz$", re.I)
+_OD_MV_RE = re.compile(r"^(-?\d+)\s*mv$", re.I)
+_OD_RANGE_RE = re.compile(r"^(\w+):\s*(-?\d+)\s*(?:mhz|mv)\s+(-?\d+)\s*(?:mhz|mv)$", re.I)
 
 
 def _r(p):
@@ -103,6 +117,99 @@ def parse_profiles(text):
     return [n for _, n, _ in rows if n != "CUSTOM"], cur
 
 
+def parse_od(text):
+    """pp_od_clk_voltage text -> {"sclk_min", "sclk_max", "mclk_min", "mclk_max",
+    "vddgfx_offset", "range": {key: [lo, hi]}}, only what the card reports."""
+    sections, cur = {}, None
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith("OD_") and s.endswith(":"):
+            cur = sections.setdefault(s[3:-1], [])
+        elif cur is not None and s:
+            cur.append(s)
+    out = {}
+    for name, key in (("SCLK", "sclk"), ("MCLK", "mclk")):
+        rows = dict((int(m.group(1)), int(m.group(2)))
+                    for m in map(_OD_ROW_RE.match, sections.get(name, [])) if m)
+        if 0 in rows and 1 in rows:
+            out[f"{key}_min"], out[f"{key}_max"] = rows[0], rows[1]
+    mv = [m for m in map(_OD_MV_RE.match, sections.get("VDDGFX_OFFSET", [])) if m]
+    if mv:
+        out["vddgfx_offset"] = int(mv[0].group(1))
+    rng = {}
+    for m in map(_OD_RANGE_RE.match, sections.get("RANGE", [])):
+        key = m and _OD_RANGE_KEYS.get(m.group(1).upper())
+        if key and key in out:
+            rng[key] = [int(m.group(2)), int(m.group(3))]
+    out["range"] = rng
+    return out
+
+
+def parse_od_args(args):
+    """['sclk_max=2800', 'vddgfx_offset=-50'] -> ({key: int}, error)."""
+    values = {}
+    for a in args:
+        key, sep, val = a.partition("=")
+        if not sep or key not in OD_CMDS or key in values:
+            return None, f"invalid overdrive setting: {a} (keys: {', '.join(OD_CMDS)})"
+        try:
+            values[key] = int(val)
+        except ValueError:
+            return None, f"invalid overdrive value: {a}"
+    return (values, None) if values else (None, "no overdrive setting given")
+
+
+def check_od(od, values):
+    """Every value against the card's live OD_RANGE; out of range is refused,
+    never clamped."""
+    for key, v in values.items():
+        if key not in OD_CMDS:
+            return f"invalid overdrive setting: {key}"
+        if key not in od.get("range", {}):
+            return f"{key}: not offered by this card's OverDrive"
+        lo, hi = od["range"][key]
+        if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+            return f"{key} {v} outside {lo}..{hi}"
+        floor = od.get(_OD_FLOOR.get(key))
+        if floor is not None and v < floor:
+            return f"{key} {v} below the current minimum {floor}"
+    return None
+
+
+def write_od(d, values, od):
+    """Stage each value, then commit. If anything fails, the card's current
+    values are staged back (uncommitted) so a later commit cannot pick up a
+    half-written table."""
+    p = d / OD_FILE
+    values = {k: values[k] for k in OD_CMDS if k in values}  # fixed order
+    for key, v in values.items():
+        err = write(p, OD_CMDS[key].format(v) + "\n")
+        if err:
+            break
+    else:
+        err = write(p, "c\n")
+        if not err:
+            return None
+    for key in values:
+        if od.get(key) is not None:
+            write(p, OD_CMDS[key].format(od[key]) + "\n")
+    return err
+
+
+def set_od(d, values):
+    if not (d / OD_FILE).exists():
+        return "OverDrive off (needs amdgpu.ppfeaturemask bit 0x4000)"
+    od = parse_od(_r(d / OD_FILE))
+    return check_od(od, values) or write_od(d, values, od)
+
+
+def reset_od(d):
+    p = d / OD_FILE
+    if not p.exists():
+        return None
+    return write(p, "r\n") or write(p, "c\n")
+
+
 def load_state():
     try:
         data = json.loads(STATE.read_text())
@@ -150,7 +257,8 @@ def card_info(d, hw):
         "runtime_pm": _r(d / "power" / "control"),
         "runtime_status": _r(d / "power" / "runtime_status"),
         "fan_mode": {"0": "off", "1": "manual", "2": "auto"}.get(_r(hw / "pwm1_enable") if hw else None),
-        "overdrive": (d / "pp_od_clk_voltage").exists() or (d / "gpu_od").is_dir(),
+        "overdrive": (d / OD_FILE).exists() or (d / "gpu_od").is_dir(),
+        "od": parse_od(_r(d / OD_FILE)) if (d / OD_FILE).exists() else None,
         "saved": load_state().get(card_key(d), {}),
     }
 
@@ -226,6 +334,8 @@ def set_clocks(d, kind, spec, saved_clocks):
 def apply_saved(d, hw, s):
     """Re-apply one card's saved settings; returns the errors."""
     errs = []
+    if s.get("od"):
+        errs.append(set_od(d, s["od"]))
     if s.get("power_cap_w"):
         errs.append(set_power_cap(d, hw, int(s["power_cap_w"])))
     if s.get("profile"):
@@ -244,7 +354,8 @@ def apply_saved(d, hw, s):
 
 
 USAGE = ("usage: dgpuctl get | apply | set-power-cap PCI W | set-dpm PCI LEVEL | "
-         "set-profile PCI NAME | set-clocks PCI KIND IDX,..|auto | set-runtime-pm PCI on|auto | reset PCI")
+         "set-profile PCI NAME | set-clocks PCI KIND IDX,..|auto | set-runtime-pm PCI on|auto | "
+         "set-od PCI KEY=VALUE.. | reset-od PCI | reset PCI")
 
 
 def main(argv):
@@ -295,9 +406,18 @@ def main(argv):
             err = write(d / "power" / "control", argv[3])
             if not err:
                 save(d, runtime_pm=None if argv[3] == "on" else argv[3])
+    elif cmd == "set-od" and len(argv) >= 4:
+        values, err = parse_od_args(argv[3:])
+        err = err or set_od(d, values)
+        if not err:
+            save(d, od={**(saved.get("od") or {}), **values})
+    elif cmd == "reset-od" and len(argv) == 3:
+        err = reset_od(d) if (d / OD_FILE).exists() else "OverDrive off"
+        if not err:
+            save(d, od=None)
     elif cmd == "reset" and len(argv) == 3:
         info = card_info(d, hw)
-        errs = [set_dpm(d, "auto"), write(d / "power" / "control", "on")]
+        errs = [set_dpm(d, "auto"), write(d / "power" / "control", "on"), reset_od(d)]
         if info["power_cap_default_w"]:
             errs.append(write(hw / "power1_cap", str(info["power_cap_default_w"] * 1_000_000)))
         if "BOOTUP_DEFAULT" in info["profiles"]:

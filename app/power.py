@@ -315,6 +315,29 @@ def set_dgpu_runtime_pm(pci: str, mode: str) -> dict:
     return _bad_pci(pci) or _dgpuctl("set-runtime-pm", pci, mode)
 
 
+# OverDrive keys dgpuctl accepts; the values are checked there against the
+# card's live OD_RANGE (out of range is refused, not clamped).
+DGPU_OD_KEYS = ("sclk_max", "mclk_max", "vddgfx_offset")
+
+
+def set_dgpu_od(pci: str, values: dict) -> dict:
+    """values: any of sclk_max / mclk_max (MHz), vddgfx_offset (mV), as ints."""
+    if not values:
+        return {"ok": False, "error": "no overdrive setting given"}
+    args = []
+    for key, v in values.items():
+        if key not in DGPU_OD_KEYS:
+            return {"ok": False, "error": f"invalid overdrive setting: {key!r}"}
+        if isinstance(v, bool) or not isinstance(v, int) or not -100_000 < v < 100_000:
+            return {"ok": False, "error": f"invalid {key}: {v!r}"}
+        args.append(f"{key}={v}")
+    return _bad_pci(pci) or _dgpuctl("set-od", pci, *args)
+
+
+def reset_dgpu_od(pci: str) -> dict:
+    return _bad_pci(pci) or _dgpuctl("reset-od", pci)
+
+
 def reset_dgpu(pci: str) -> dict:
     return _bad_pci(pci) or _dgpuctl("reset", pci)
 

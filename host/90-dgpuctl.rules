@@ -1,4 +1,4 @@
-# Re-apply saved eGPU settings (power cap, profile, clocks) when a discrete AMD card attaches.
+# Re-apply saved eGPU settings (power cap, profile, clocks, OverDrive) when a discrete AMD card attaches.
 # Install as /etc/udev/rules.d/90-dgpuctl.rules plus dgpuctl-apply.service on the host;
 # gpu-map.service also runs `dgpuctl apply` (ExecStartPost) at boot.
 # Never RUN systemd-run here: during boot it blocks on PID 1, the udev queue never empties,

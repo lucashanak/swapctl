@@ -158,3 +158,178 @@ def test_swapctl_sends_checked_args(monkeypatch):
     assert power.set_dgpu_clocks(PCI, "mclk", "2,3")["ok"]
     assert power.set_dgpu_profile(PCI, "COMPUTE")["ok"]
     assert sent == [("set-clocks", PCI, "mclk", "2,3"), ("set-profile", PCI, "COMPUTE")]
+
+
+# ------------------------------------------------------------ OverDrive
+
+OD_TEXT = """OD_SCLK:
+0: 500Mhz
+1: 2895Mhz
+OD_MCLK:
+0: 97Mhz
+1: 1250MHz
+OD_RANGE:
+SCLK:     500Mhz       5000Mhz
+MCLK:      97Mhz       1500Mhz
+VDDGFX_OFFSET:    -450mv          0mv
+OD_VDDGFX_OFFSET:
+0mV
+"""
+
+
+@pytest.fixture()
+def od(ctl, monkeypatch):
+    """A fake pp_od_clk_voltage that keeps its text; every write is recorded
+    instead of reaching the file, like the kernel's command interface."""
+    mod, dev, hw = ctl
+    (dev / mod.OD_FILE).write_text(OD_TEXT)
+    sent, real = [], mod.write
+
+    def rec(p, v):
+        if p.name == mod.OD_FILE:
+            sent.append(v)
+            return None
+        return real(p, v)
+    monkeypatch.setattr(mod, "write", rec)
+    return mod, dev, hw, sent
+
+
+def test_parse_od_real_7900xtx():
+    mod = _load()
+    assert mod.parse_od(OD_TEXT) == {
+        "sclk_min": 500, "sclk_max": 2895, "mclk_min": 97, "mclk_max": 1250, "vddgfx_offset": 0,
+        "range": {"sclk_max": [500, 5000], "mclk_max": [97, 1500], "vddgfx_offset": [-450, 0]}}
+    # an APU's table: sclk only, no voltage offset
+    igpu = mod.parse_od("OD_SCLK:\n0:        600Mhz\n1:       2900Mhz\nOD_RANGE:\nSCLK:     600Mhz       2900Mhz\n")
+    assert igpu == {"sclk_min": 600, "sclk_max": 2900, "range": {"sclk_max": [600, 2900]}}
+
+
+def test_get_reports_od(od, capsys):
+    mod, _, _, _ = od
+    c = run(mod, capsys, "get")[1]["cards"][0]
+    assert c["overdrive"] and c["od"]["vddgfx_offset"] == 0 and c["od"]["range"]["mclk_max"] == [97, 1500]
+
+
+@pytest.mark.parametrize("args", [
+    ["sclk_max=5001"], ["mclk_max=1501"], ["vddgfx_offset=-451"], ["vddgfx_offset=10"],
+    ["sclk_max=499"], ["mclk_max=96"], ["fclk_max=2000"], ["sclk_max=2.8e3"], ["sclk_max"],
+    ["sclk_max=2800", "sclk_max=2900"], ["mclk_max=1300", "vddgfx_offset=-500"],
+])
+def test_od_out_of_range_refused_nothing_written(od, capsys, args):
+    mod, _, _, sent = od
+    rc, out = run(mod, capsys, "set-od", PCI, *args)
+    assert rc == 1 and not out["ok"] and sent == [] and not mod.STATE.exists()
+
+
+def test_od_below_current_min_refused(od, capsys):
+    mod, dev, _, sent = od
+    (dev / mod.OD_FILE).write_text(OD_TEXT.replace("0: 97Mhz", "0: 800Mhz"))
+    assert run(mod, capsys, "set-od", PCI, "mclk_max=700")[0] == 1 and sent == []
+
+
+def test_od_set_saves_and_apply_restores(od, capsys):
+    mod, _, _, sent = od
+    rc, out = run(mod, capsys, "set-od", PCI, "vddgfx_offset=-80", "mclk_max=1300")
+    assert rc == 0 and out["ok"]
+    assert sent == ["m 1 1300\n", "vo -80\n", "c\n"]
+    rc, _ = run(mod, capsys, "set-od", PCI, "sclk_max=2800")
+    assert rc == 0 and sent[3:] == ["s 1 2800\n", "c\n"]
+    saved = json.loads(mod.STATE.read_text())["a3588802edbbabbe"]
+    assert saved == {"od": {"vddgfx_offset": -80, "mclk_max": 1300, "sclk_max": 2800}}
+    sent.clear()
+    rc, out = run(mod, capsys, "apply")
+    assert rc == 0 and out["applied"] == {PCI: []}
+    assert sent == ["s 1 2800\n", "m 1 1300\n", "vo -80\n", "c\n"]
+
+
+def test_od_apply_refuses_saved_value_now_out_of_range(od, capsys):
+    mod, dev, _, sent = od
+    mod.STATE.write_text(json.dumps({"a3588802edbbabbe": {"od": {"vddgfx_offset": -600}}}))
+    rc, out = run(mod, capsys, "apply")
+    assert rc == 1 and "outside" in out["applied"][PCI][0] and sent == []
+
+
+def test_od_failed_write_restages_current_values(od, capsys, monkeypatch):
+    mod, _, _, sent = od
+    rec = mod.write
+
+    def failing(p, v):
+        if v.startswith("m "):
+            sent.append(v)
+            return "pp_od_clk_voltage: [Errno 22] Invalid argument"
+        return rec(p, v)
+    monkeypatch.setattr(mod, "write", failing)
+    rc, out = run(mod, capsys, "set-od", PCI, "vddgfx_offset=-50", "mclk_max=1400")
+    assert rc == 1 and "Invalid argument" in out["error"]
+    # mclk is staged first and fails: both are staged back, nothing committed
+    assert sent == ["m 1 1400\n", "m 1 1250\n", "vo 0\n"]
+    assert not mod.STATE.exists()
+
+
+def test_od_reset(od, capsys):
+    mod, _, _, sent = od
+    run(mod, capsys, "set-od", PCI, "vddgfx_offset=-50")
+    run(mod, capsys, "set-profile", PCI, "COMPUTE")
+    sent.clear()
+    assert run(mod, capsys, "reset-od", PCI)[0] == 0
+    assert sent == ["r\n", "c\n"]
+    assert json.loads(mod.STATE.read_text()) == {"a3588802edbbabbe": {"profile": "COMPUTE"}}
+
+
+def test_od_without_overdrive(ctl, capsys):
+    mod, _, _ = ctl
+    assert run(mod, capsys, "set-od", PCI, "vddgfx_offset=-50")[0] == 1
+    assert run(mod, capsys, "reset-od", PCI)[0] == 1
+
+
+@pytest.mark.parametrize("values", [
+    {}, {"sclk_max; reboot": 1}, {"vddgfx_offset": "-50; id"}, {"vddgfx_offset": True},
+    {"mclk_max": 1.5}, {"sclk_max": 10**9},
+])
+def test_swapctl_od_never_sends_unchecked_args(monkeypatch, values):
+    sent = []
+    monkeypatch.setattr(power, "_dgpuctl", lambda *a, **k: sent.append(a) or {"ok": True})
+    assert power.set_dgpu_od(PCI, values)["ok"] is False and sent == []
+    assert power.reset_dgpu_od("$(id)")["ok"] is False and sent == []
+
+
+def test_swapctl_od_sends_checked_args(monkeypatch):
+    sent = []
+    monkeypatch.setattr(power, "_dgpuctl", lambda *a, **k: sent.append(a) or {"ok": True})
+    assert power.set_dgpu_od(PCI, {"sclk_max": 2800, "vddgfx_offset": -50})["ok"]
+    assert power.reset_dgpu_od(PCI)["ok"]
+    assert sent == [("set-od", PCI, "sclk_max=2800", "vddgfx_offset=-50"), ("reset-od", PCI)]
+
+
+@pytest.fixture()
+def authed_client(monkeypatch):
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    import app.main as main_mod
+    import app.routers.auth as auth_mod
+    from app.config import settings
+
+    patched = replace(settings, password="test-pw")
+    monkeypatch.setattr(main_mod, "settings", patched)
+    monkeypatch.setattr(auth_mod, "settings", patched)
+    with TestClient(main_mod.app, base_url="https://testserver") as c:
+        resp = c.post(f"{settings.root_path}/login", data={"password": "test-pw"},
+                      follow_redirects=False)
+        assert resp.status_code in (302, 303)
+        yield c
+
+
+def test_od_endpoints(monkeypatch, authed_client):
+    from app.config import settings
+    sent = []
+    monkeypatch.setattr(power, "_dgpuctl", lambda *a, **k: sent.append(a) or {"ok": True})
+    base = f"{settings.root_path}/api/power"
+    r = authed_client.post(f"{base}/dgpu-od", data={"pci": PCI, "sclk_max": "", "mclk_max": "1300",
+                                                    "vddgfx_offset": " -60 "})
+    assert r.status_code == 200 and sent == [("set-od", PCI, "mclk_max=1300", "vddgfx_offset=-60")]
+    assert authed_client.post(f"{base}/dgpu-od", data={"pci": PCI, "vddgfx_offset": "-6x"}).status_code == 400
+    assert authed_client.post(f"{base}/dgpu-od", data={"pci": PCI}).status_code == 400
+    assert authed_client.post(f"{base}/dgpu-od-reset", data={"pci": PCI}).status_code == 200
+    assert sent[-1] == ("reset-od", PCI) and len(sent) == 2
