@@ -15,6 +15,9 @@ Install as /usr/local/bin/dgpuctl (root). Prints one JSON object.
   dgpuctl set-od <pci> KEY=VALUE...       # OverDrive (pp_od_clk_voltage), keys:
                                           # sclk_max mclk_max (MHz), vddgfx_offset (mV)
   dgpuctl reset-od <pci>                  # OverDrive back to stock, and forget it
+  dgpuctl set-fan <pci> KEY=VALUE...      # fan control (gpu_od/fan_ctrl), keys: the file
+                                          # names, fan_curve=T:P,... (hotspot C : speed %)
+  dgpuctl reset-fan <pci>                 # fans back to stock, and forget them
   dgpuctl reset <pci>                     # defaults, and forget the saved settings
   dgpuctl apply                           # re-apply saved settings (boot, re-attach)
 
@@ -48,6 +51,21 @@ _OD_RANGE_KEYS = {"SCLK": "sclk_max", "MCLK": "mclk_max", "VDDGFX_OFFSET": "vddg
 _OD_ROW_RE = re.compile(r"^(\d+):\s*(\d+)\s*mhz$", re.I)
 _OD_MV_RE = re.compile(r"^(-?\d+)\s*mv$", re.I)
 _OD_RANGE_RE = re.compile(r"^(\w+):\s*(-?\d+)\s*(?:mhz|mv)\s+(-?\d+)\s*(?:mhz|mv)$", re.I)
+# Fan control on SMU13, one file per setting under gpu_od/fan_ctrl
+# (Documentation/gpu/amdgpu/thermal): write the value ("<index> <temp> <pct>"
+# per fan_curve point), then "c" commits the whole OverDrive table; "r" restores
+# that one setting from the boot table and commits. The curve switches the
+# firmware to manual fan control, the acoustic / target / minimum settings back
+# to auto; zero RPM works in both.
+FAN_DIR = ("gpu_od", "fan_ctrl")
+FAN_AUTO_KEYS = ("acoustic_limit_rpm_threshold", "acoustic_target_rpm_threshold",
+                 "fan_target_temperature", "fan_minimum_pwm")
+FAN_ZERO_KEYS = ("fan_zero_rpm_enable", "fan_zero_rpm_stop_temperature")
+FAN_KEYS = FAN_ZERO_KEYS + FAN_AUTO_KEYS + ("fan_curve",)  # write order: the curve last
+_FAN_INT_RE = re.compile(r"^-?\d+$")
+_FAN_RANGE_RE = re.compile(r"^[A-Z_]+:\s*(-?\d+)\s+(-?\d+)$")
+_FAN_POINT_RE = re.compile(r"^(\d+):\s*(-?\d+)\s*C\s+(-?\d+)\s*%$", re.I)
+_FAN_CURVE_RANGE_RE = re.compile(r"^FAN_CURVE\((.*)\):\s*(-?\d+)\s*[C%]\s+(-?\d+)\s*[C%]$", re.I)
 
 
 def _r(p):
@@ -210,6 +228,175 @@ def reset_od(d):
     return write(p, "r\n") or write(p, "c\n")
 
 
+def parse_fan_value(text):
+    """'FAN_MINIMUM_PWM:\\n20\\nOD_RANGE:\\nMINIMUM_PWM: 20 100' -> (20, [20, 100])."""
+    value, rng = None, None
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if value is None and _FAN_INT_RE.match(s):
+            value = int(s)
+        m = _FAN_RANGE_RE.match(s)
+        if m:
+            rng = [int(m.group(1)), int(m.group(2))]
+    return value, rng
+
+
+def parse_fan_curve(text):
+    """fan_curve text -> ([[temp, pct], ...], {"temp": [lo, hi], "pct": [lo, hi]}).
+    All points 0C 0% means no curve was ever set (the firmware's own auto)."""
+    points, rng = {}, {}
+    for line in (text or "").splitlines():
+        s = line.strip()
+        m = _FAN_POINT_RE.match(s)
+        if m:
+            points[int(m.group(1))] = [int(m.group(2)), int(m.group(3))]
+        m = _FAN_CURVE_RANGE_RE.match(s)
+        if m:
+            rng["temp" if "temp" in m.group(1).lower() else "pct"] = [int(m.group(2)), int(m.group(3))]
+    return [points[i] for i in sorted(points)], rng
+
+
+def fan_dir(d):
+    return d.joinpath(*FAN_DIR)
+
+
+def parse_fan(d):
+    """The card's fan_ctrl files -> {key: value, "fan_curve": [[t, p], ..],
+    "range": {key: [lo, hi], "fan_curve": {"temp", "pct"}}}, or None."""
+    fd = fan_dir(d)
+    if not fd.is_dir():
+        return None
+    out, rng = {}, {}
+    for key in FAN_ZERO_KEYS + FAN_AUTO_KEYS:
+        if (fd / key).exists():
+            v, r = parse_fan_value(_r(fd / key))
+            if v is not None and r:
+                out[key], rng[key] = v, r
+    if (fd / "fan_curve").exists():
+        points, r = parse_fan_curve(_r(fd / "fan_curve"))
+        if points and "temp" in r and "pct" in r:
+            out["fan_curve"], rng["fan_curve"] = points, r
+    out["range"] = rng
+    return out
+
+
+def parse_curve(spec):
+    """'40:30,60:45' -> [[40, 30], [60, 45]], or None."""
+    try:
+        points = [[int(t), int(p)] for t, p in (x.split(":") for x in spec.split(","))]
+    except ValueError:
+        return None
+    return points or None
+
+
+def parse_fan_args(args):
+    """['acoustic_limit_rpm_threshold=2800', 'fan_curve=40:30,..'] -> ({key: value}, error)."""
+    values = {}
+    for a in args:
+        key, sep, val = a.partition("=")
+        if not sep or key not in FAN_KEYS or key in values:
+            return None, f"invalid fan setting: {a} (keys: {', '.join(FAN_KEYS)})"
+        if key == "fan_curve":
+            values[key] = parse_curve(val)
+            if values[key] is None:
+                return None, f"invalid fan curve: {val} (TEMP:PCT,... one per point)"
+            continue
+        try:
+            values[key] = int(val)
+        except ValueError:
+            return None, f"invalid fan value: {a}"
+    return (values, None) if values else (None, "no fan setting given")
+
+
+def _int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def check_fan(fan, values):
+    """Every value against the card's live OD_RANGE; out of range is refused,
+    never clamped. A curve gives every point, temperatures rising, speeds not
+    falling."""
+    rng = fan.get("range", {})
+    for key, v in values.items():
+        if key not in FAN_KEYS:
+            return f"invalid fan setting: {key}"
+        if key not in rng:
+            return f"{key}: not offered by this card's fan control"
+        if key == "fan_curve":
+            n = len(fan["fan_curve"])
+            if not isinstance(v, list) or len(v) != n:
+                return f"fan_curve needs all {n} points"
+            (tlo, thi), (plo, phi) = rng[key]["temp"], rng[key]["pct"]
+            for i, pt in enumerate(v):
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2 or not all(map(_int, pt)):
+                    return f"fan_curve point {i}: invalid {pt!r}"
+                if not tlo <= pt[0] <= thi:
+                    return f"fan_curve point {i}: {pt[0]} C outside {tlo}..{thi}"
+                if not plo <= pt[1] <= phi:
+                    return f"fan_curve point {i}: {pt[1]} % outside {plo}..{phi}"
+                if i and (pt[0] <= v[i - 1][0] or pt[1] < v[i - 1][1]):
+                    return f"fan_curve point {i}: temperatures must rise and speeds not fall"
+            continue
+        lo, hi = rng[key]
+        if not _int(v) or not lo <= v <= hi:
+            return f"{key} {v} outside {lo}..{hi}"
+    return None
+
+
+def _stage_fan(fd, key, v):
+    if key == "fan_curve":
+        for i, (t, p) in enumerate(v):
+            err = write(fd / key, f"{i} {t} {p}\n")
+            if err:
+                return err
+        return None
+    return write(fd / key, f"{v}\n")
+
+
+def write_fan(d, values, fan, saved_curve=None):
+    """Stage each value (the curve last, so it wins the fan mode), then commit.
+    If anything fails, what was staged is put back (uncommitted): the current
+    values, and the saved curve, or the boot curve when none was saved."""
+    fd = fan_dir(d)
+    values = {k: values[k] for k in FAN_KEYS if k in values}  # fixed order
+    staged = []
+    for key, v in values.items():
+        staged.append(key)
+        err = _stage_fan(fd, key, v)
+        if err:
+            break
+    else:
+        err = write(fd / "fan_curve" if (fd / "fan_curve").exists() else fd / staged[-1], "c\n")
+        if not err:
+            return None
+    for key in staged:
+        if key != "fan_curve" and fan.get(key) is not None:
+            write(fd / key, f"{fan[key]}\n")
+    if saved_curve:
+        _stage_fan(fd, "fan_curve", saved_curve)
+    elif "fan_curve" in staged:
+        write(fd / "fan_curve", "r\n")
+    return err
+
+
+def set_fan(d, values, saved_curve=None):
+    fan = parse_fan(d)
+    if fan is None:
+        return "fan control off (needs amdgpu.ppfeaturemask bit 0x4000)"
+    return check_fan(fan, values) or write_fan(d, values, fan, saved_curve)
+
+
+def reset_fan(d):
+    """Every fan setting back to the boot table ("r" per file), then commit."""
+    fd = fan_dir(d)
+    if not fd.is_dir():
+        return None
+    errs = [write(fd / key, "r\n") for key in FAN_KEYS if (fd / key).exists()]
+    if (fd / "fan_curve").exists():
+        errs.append(write(fd / "fan_curve", "c\n"))
+    return "; ".join(e for e in errs if e) or None
+
+
 def load_state():
     try:
         data = json.loads(STATE.read_text())
@@ -259,6 +446,7 @@ def card_info(d, hw):
         "fan_mode": {"0": "off", "1": "manual", "2": "auto"}.get(_r(hw / "pwm1_enable") if hw else None),
         "overdrive": (d / OD_FILE).exists() or (d / "gpu_od").is_dir(),
         "od": parse_od(_r(d / OD_FILE)) if (d / OD_FILE).exists() else None,
+        "fan": parse_fan(d),
         "saved": load_state().get(card_key(d), {}),
     }
 
@@ -336,6 +524,8 @@ def apply_saved(d, hw, s):
     errs = []
     if s.get("od"):
         errs.append(set_od(d, s["od"]))
+    if s.get("fan"):
+        errs.append(set_fan(d, s["fan"]))
     if s.get("power_cap_w"):
         errs.append(set_power_cap(d, hw, int(s["power_cap_w"])))
     if s.get("profile"):
@@ -355,7 +545,7 @@ def apply_saved(d, hw, s):
 
 USAGE = ("usage: dgpuctl get | apply | set-power-cap PCI W | set-dpm PCI LEVEL | "
          "set-profile PCI NAME | set-clocks PCI KIND IDX,..|auto | set-runtime-pm PCI on|auto | "
-         "set-od PCI KEY=VALUE.. | reset-od PCI | reset PCI")
+         "set-od PCI KEY=VALUE.. | reset-od PCI | set-fan PCI KEY=VALUE.. | reset-fan PCI | reset PCI")
 
 
 def main(argv):
@@ -415,9 +605,27 @@ def main(argv):
         err = reset_od(d) if (d / OD_FILE).exists() else "OverDrive off"
         if not err:
             save(d, od=None)
+            # "r" on pp_od_clk_voltage restores the whole boot table, fans too
+            if saved.get("fan"):
+                err = set_fan(d, saved["fan"])
+    elif cmd == "set-fan" and len(argv) >= 4:
+        values, err = parse_fan_args(argv[3:])
+        if not err and "fan_curve" in values and set(values) & set(FAN_AUTO_KEYS):
+            err = "fan_curve (manual fan mode) and the auto-mode settings cannot be set together"
+        saved_fan = saved.get("fan") or {}
+        err = err or set_fan(d, values, saved_fan.get("fan_curve"))
+        if not err:
+            fan = {**saved_fan, **values}
+            if set(values) & set(FAN_AUTO_KEYS):
+                fan.pop("fan_curve", None)  # the firmware is back in auto mode
+            save(d, fan=fan)
+    elif cmd == "reset-fan" and len(argv) == 3:
+        err = reset_fan(d) if fan_dir(d).is_dir() else "fan control off"
+        if not err:
+            save(d, fan=None)
     elif cmd == "reset" and len(argv) == 3:
         info = card_info(d, hw)
-        errs = [set_dpm(d, "auto"), write(d / "power" / "control", "on"), reset_od(d)]
+        errs = [set_dpm(d, "auto"), write(d / "power" / "control", "on"), reset_od(d), reset_fan(d)]
         if info["power_cap_default_w"]:
             errs.append(write(hw / "power1_cap", str(info["power_cap_default_w"] * 1_000_000)))
         if "BOOTUP_DEFAULT" in info["profiles"]:

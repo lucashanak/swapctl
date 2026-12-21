@@ -333,3 +333,244 @@ def test_od_endpoints(monkeypatch, authed_client):
     assert authed_client.post(f"{base}/dgpu-od", data={"pci": PCI}).status_code == 400
     assert authed_client.post(f"{base}/dgpu-od-reset", data={"pci": PCI}).status_code == 200
     assert sent[-1] == ("reset-od", PCI) and len(sent) == 2
+
+
+# ------------------------------------------------------------ fan control
+
+FAN_FILES = {
+    "acoustic_limit_rpm_threshold": "OD_ACOUSTIC_LIMIT:\n2300\nOD_RANGE:\nACOUSTIC_LIMIT: 500 3000\n",
+    "acoustic_target_rpm_threshold": "OD_ACOUSTIC_TARGET:\n1400\nOD_RANGE:\nACOUSTIC_TARGET: 500 3000\n",
+    "fan_curve": "OD_FAN_CURVE:\n" + "".join(f"{i}: 0C 0%\n" for i in range(5))
+                 + "OD_RANGE:\nFAN_CURVE(hotspot temp): 25C 100C\nFAN_CURVE(fan speed): 20% 100%\n",
+    "fan_minimum_pwm": "FAN_MINIMUM_PWM:\n20\nOD_RANGE:\nMINIMUM_PWM: 20 100\n",
+    "fan_target_temperature": "FAN_TARGET_TEMPERATURE:\n80\nOD_RANGE:\nTARGET_TEMPERATURE: 25 105\n",
+    "fan_zero_rpm_enable": "FAN_ZERO_RPM_ENABLE:\n1\nOD_RANGE:\nZERO_RPM_ENABLE: 0 1\n",
+    "fan_zero_rpm_stop_temperature":
+        "FAN_ZERO_RPM_STOP_TEMPERATURE:\n55\nOD_RANGE:\nZERO_RPM_STOP_TEMPERATURE: 25 100\n",
+}
+CURVE = "fan_curve=40:30,55:40,70:55,85:75,95:100"
+CURVE_PTS = [[40, 30], [55, 40], [70, 55], [85, 75], [95, 100]]
+
+
+@pytest.fixture()
+def fan(od, monkeypatch):
+    """The real 7900 XTX fan_ctrl files (live text 2026-12-21); writes to them and
+    to pp_od_clk_voltage are recorded as (file, text) instead of reaching them."""
+    mod, dev, hw, _ = od
+    fd = dev / "gpu_od" / "fan_ctrl"
+    fd.mkdir(parents=True)
+    for name, text in FAN_FILES.items():
+        (fd / name).write_text(text)
+    sent, real = [], mod.write
+
+    def rec(p, v):
+        if p.name in FAN_FILES or p.name == mod.OD_FILE:
+            sent.append((p.name, v))
+            return None
+        return real(p, v)
+    monkeypatch.setattr(mod, "write", rec)
+    return mod, dev, hw, sent
+
+
+def test_parse_fan_real_7900xtx(fan):
+    mod, dev, _, _ = fan
+    assert mod.parse_fan(dev) == {
+        "fan_zero_rpm_enable": 1, "fan_zero_rpm_stop_temperature": 55,
+        "acoustic_limit_rpm_threshold": 2300, "acoustic_target_rpm_threshold": 1400,
+        "fan_target_temperature": 80, "fan_minimum_pwm": 20, "fan_curve": [[0, 0]] * 5,
+        "range": {"fan_zero_rpm_enable": [0, 1], "fan_zero_rpm_stop_temperature": [25, 100],
+                  "acoustic_limit_rpm_threshold": [500, 3000], "acoustic_target_rpm_threshold": [500, 3000],
+                  "fan_target_temperature": [25, 105], "fan_minimum_pwm": [20, 100],
+                  "fan_curve": {"temp": [25, 100], "pct": [20, 100]}}}
+
+
+def test_get_reports_fan(fan, capsys):
+    mod, _, _, _ = fan
+    c = run(mod, capsys, "get")[1]["cards"][0]
+    assert c["fan"]["acoustic_limit_rpm_threshold"] == 2300 and len(c["fan"]["fan_curve"]) == 5
+
+
+def test_no_fan_dir_reports_none(ctl, capsys):
+    mod, _, _ = ctl
+    assert run(mod, capsys, "get")[1]["cards"][0]["fan"] is None
+    assert run(mod, capsys, "set-fan", PCI, "fan_minimum_pwm=30")[0] == 1
+    assert run(mod, capsys, "reset-fan", PCI)[0] == 1
+
+
+@pytest.mark.parametrize("args", [
+    ["acoustic_limit_rpm_threshold=3001"], ["acoustic_limit_rpm_threshold=499"],
+    ["acoustic_target_rpm_threshold=4000"], ["fan_minimum_pwm=19"], ["fan_minimum_pwm=101"],
+    ["fan_target_temperature=106"], ["fan_zero_rpm_enable=2"], ["fan_zero_rpm_stop_temperature=24"],
+    ["fan_speed=50"], ["fan_minimum_pwm=3e1"], ["fan_minimum_pwm"], ["fan_minimum_pwm=30", "fan_minimum_pwm=40"],
+    ["fan_curve=40:30,55:40,70:55,85:75"],                 # a point missing
+    ["fan_curve=40:30,55:40,70:55,85:75,95:100,99:100"],    # one too many
+    ["fan_curve=24:30,55:40,70:55,85:75,95:100"],           # temp below range
+    ["fan_curve=40:30,55:40,70:55,85:75,101:100"],          # temp above range
+    ["fan_curve=40:19,55:40,70:55,85:75,95:100"],           # speed below range
+    ["fan_curve=40:30,55:40,70:55,85:75,95:101"],           # speed above range
+    ["fan_curve=40:30,40:40,70:55,85:75,95:100"],           # temperature not rising
+    ["fan_curve=40:30,55:40,70:35,85:75,95:100"],           # speed falling
+    ["fan_curve=40-30,55:40,70:55,85:75,95:100"], ["fan_curve="],
+    [CURVE, "acoustic_limit_rpm_threshold=2800"],           # manual and auto mode at once
+    ["acoustic_limit_rpm_threshold=2800", "fan_minimum_pwm=10"],
+])
+def test_fan_out_of_range_refused_nothing_written(fan, capsys, args):
+    mod, _, _, sent = fan
+    rc, out = run(mod, capsys, "set-fan", PCI, *args)
+    assert rc == 1 and not out["ok"] and sent == [] and not mod.STATE.exists()
+
+
+def test_fan_set_saves_and_apply_restores(fan, capsys):
+    mod, _, _, sent = fan
+    rc, out = run(mod, capsys, "set-fan", PCI, "fan_minimum_pwm=25", "acoustic_limit_rpm_threshold=2800")
+    assert rc == 0 and out["ok"]
+    assert sent == [("acoustic_limit_rpm_threshold", "2800\n"), ("fan_minimum_pwm", "25\n"),
+                    ("fan_curve", "c\n")]
+    sent.clear()
+    assert run(mod, capsys, "set-fan", PCI, "fan_zero_rpm_enable=0", CURVE)[0] == 0
+    assert sent == [("fan_zero_rpm_enable", "0\n")] + [
+        ("fan_curve", f"{i} {t} {p}\n") for i, (t, p) in enumerate(CURVE_PTS)] + [("fan_curve", "c\n")]
+    saved = json.loads(mod.STATE.read_text())["a3588802edbbabbe"]
+    assert saved == {"fan": {"fan_minimum_pwm": 25, "acoustic_limit_rpm_threshold": 2800,
+                             "fan_zero_rpm_enable": 0, "fan_curve": CURVE_PTS}}
+    sent.clear()
+    rc, out = run(mod, capsys, "apply")
+    assert rc == 0 and out["applied"] == {PCI: []}
+    # fixed order, the curve last so it decides the fan mode, one commit
+    assert sent == [("fan_zero_rpm_enable", "0\n"), ("acoustic_limit_rpm_threshold", "2800\n"),
+                    ("fan_minimum_pwm", "25\n")] + [
+        ("fan_curve", f"{i} {t} {p}\n") for i, (t, p) in enumerate(CURVE_PTS)] + [("fan_curve", "c\n")]
+
+
+def test_fan_auto_setting_forgets_saved_curve(fan, capsys):
+    mod, _, _, _ = fan
+    run(mod, capsys, "set-fan", PCI, CURVE)
+    assert run(mod, capsys, "set-fan", PCI, "fan_target_temperature=75")[0] == 0
+    saved = json.loads(mod.STATE.read_text())["a3588802edbbabbe"]
+    assert saved == {"fan": {"fan_target_temperature": 75}}
+
+
+def test_fan_and_od_saved_side_by_side_and_applied(fan, capsys):
+    mod, _, _, sent = fan
+    assert run(mod, capsys, "set-od", PCI, "vddgfx_offset=-100")[0] == 0
+    assert run(mod, capsys, "set-fan", PCI, "acoustic_limit_rpm_threshold=2800")[0] == 0
+    saved = json.loads(mod.STATE.read_text())["a3588802edbbabbe"]
+    assert saved == {"od": {"vddgfx_offset": -100}, "fan": {"acoustic_limit_rpm_threshold": 2800}}
+    sent.clear()
+    assert run(mod, capsys, "apply")[0] == 0
+    assert sent == [(mod.OD_FILE, "vo -100\n"), (mod.OD_FILE, "c\n"),
+                    ("acoustic_limit_rpm_threshold", "2800\n"), ("fan_curve", "c\n")]
+
+
+def test_fan_apply_refuses_saved_value_now_out_of_range(fan, capsys):
+    mod, _, _, sent = fan
+    mod.STATE.write_text(json.dumps({"a3588802edbbabbe": {"fan": {"fan_minimum_pwm": 5}}}))
+    rc, out = run(mod, capsys, "apply")
+    assert rc == 1 and "outside" in out["applied"][PCI][0] and sent == []
+
+
+def test_fan_failed_write_restages_current_values(fan, capsys, monkeypatch):
+    mod, _, _, sent = fan
+    rec = mod.write
+
+    def failing(p, v):
+        if p.name == "fan_minimum_pwm" and v == "30\n":
+            sent.append((p.name, v))
+            return "fan_minimum_pwm: [Errno 22] Invalid argument"
+        return rec(p, v)
+    monkeypatch.setattr(mod, "write", failing)
+    rc, out = run(mod, capsys, "set-fan", PCI, "acoustic_limit_rpm_threshold=2800", "fan_minimum_pwm=30")
+    assert rc == 1 and "Invalid argument" in out["error"]
+    assert sent == [("acoustic_limit_rpm_threshold", "2800\n"), ("fan_minimum_pwm", "30\n"),
+                    ("acoustic_limit_rpm_threshold", "2300\n"), ("fan_minimum_pwm", "20\n")]
+    assert not mod.STATE.exists()
+
+
+def test_fan_failed_curve_restores_saved_or_boot_curve(fan, capsys, monkeypatch):
+    mod, _, _, sent = fan
+    rec = mod.write
+
+    def failing(p, v):
+        if v.startswith("2 "):
+            sent.append((p.name, v))
+            return "fan_curve: [Errno 22] Invalid argument"
+        return rec(p, v)
+    monkeypatch.setattr(mod, "write", failing)
+    assert run(mod, capsys, "set-fan", PCI, CURVE)[0] == 1
+    # no curve saved: the staged points go back to the boot curve
+    assert sent[-1] == ("fan_curve", "r\n") and ("fan_curve", "c\n") not in sent
+    sent.clear()
+    mod.STATE.write_text(json.dumps({"a3588802edbbabbe": {"fan": {"fan_curve": [[30, 20]] + CURVE_PTS[1:]}}}))
+    assert run(mod, capsys, "set-fan", PCI, CURVE)[0] == 1
+    # the saved curve is staged back (this fake refuses every point 2, so it stops there too)
+    assert sent[3:] == [("fan_curve", "0 30 20\n"), ("fan_curve", "1 55 40\n"), ("fan_curve", "2 70 55\n")]
+
+
+def test_fan_reset(fan, capsys):
+    mod, _, _, sent = fan
+    run(mod, capsys, "set-fan", PCI, "acoustic_limit_rpm_threshold=2800")
+    run(mod, capsys, "set-od", PCI, "vddgfx_offset=-100")
+    sent.clear()
+    assert run(mod, capsys, "reset-fan", PCI)[0] == 0
+    assert sent == [(k, "r\n") for k in mod.FAN_KEYS] + [("fan_curve", "c\n")]
+    # the OverDrive table and the power limit stay as they are
+    assert json.loads(mod.STATE.read_text()) == {"a3588802edbbabbe": {"od": {"vddgfx_offset": -100}}}
+
+
+def test_od_reset_reapplies_saved_fans(fan, capsys):
+    mod, _, _, sent = fan
+    run(mod, capsys, "set-fan", PCI, "acoustic_limit_rpm_threshold=2800")
+    run(mod, capsys, "set-od", PCI, "vddgfx_offset=-100")
+    sent.clear()
+    assert run(mod, capsys, "reset-od", PCI)[0] == 0
+    assert sent == [(mod.OD_FILE, "r\n"), (mod.OD_FILE, "c\n"),
+                    ("acoustic_limit_rpm_threshold", "2800\n"), ("fan_curve", "c\n")]
+    assert json.loads(mod.STATE.read_text()) == {
+        "a3588802edbbabbe": {"fan": {"acoustic_limit_rpm_threshold": 2800}}}
+
+
+def test_full_reset_resets_fans(fan, capsys):
+    mod, _, _, sent = fan
+    run(mod, capsys, "set-fan", PCI, "acoustic_limit_rpm_threshold=2800")
+    sent.clear()
+    assert run(mod, capsys, "reset", PCI)[0] == 0
+    assert ("acoustic_limit_rpm_threshold", "r\n") in sent and not mod.STATE.read_text().count("fan")
+
+
+@pytest.mark.parametrize("values", [
+    {}, {"fan_speed": 50}, {"fan_minimum_pwm; reboot": 1}, {"fan_minimum_pwm": "30; id"},
+    {"fan_minimum_pwm": True}, {"fan_minimum_pwm": 1.5}, {"acoustic_limit_rpm_threshold": 10**9},
+    {"fan_curve": "40:30"}, {"fan_curve": [[40, 30, 1]]}, {"fan_curve": [["40", 30]]},
+    {"fan_curve": []}, {"fan_curve": [[40, True]]},
+])
+def test_swapctl_fan_never_sends_unchecked_args(monkeypatch, values):
+    sent = []
+    monkeypatch.setattr(power, "_dgpuctl", lambda *a, **k: sent.append(a) or {"ok": True})
+    assert power.set_dgpu_fan(PCI, values)["ok"] is False and sent == []
+    assert power.reset_dgpu_fan("$(id)")["ok"] is False and sent == []
+
+
+def test_swapctl_fan_sends_checked_args(monkeypatch):
+    sent = []
+    monkeypatch.setattr(power, "_dgpuctl", lambda *a, **k: sent.append(a) or {"ok": True})
+    assert power.set_dgpu_fan(PCI, {"acoustic_limit_rpm_threshold": 2800, "fan_curve": [[40, 30], [60, 50]]})["ok"]
+    assert power.reset_dgpu_fan(PCI)["ok"]
+    assert sent == [("set-fan", PCI, "acoustic_limit_rpm_threshold=2800", "fan_curve=40:30,60:50"),
+                    ("reset-fan", PCI)]
+
+
+def test_fan_endpoints(monkeypatch, authed_client):
+    from app.config import settings
+    sent = []
+    monkeypatch.setattr(power, "_dgpuctl", lambda *a, **k: sent.append(a) or {"ok": True})
+    base = f"{settings.root_path}/api/power"
+    r = authed_client.post(f"{base}/dgpu-fan", data={"pci": PCI, "acoustic_limit_rpm_threshold": " 2800 ",
+                                                     "fan_minimum_pwm": "", "fan_curve": ""})
+    assert r.status_code == 200 and sent == [("set-fan", PCI, "acoustic_limit_rpm_threshold=2800")]
+    r = authed_client.post(f"{base}/dgpu-fan", data={"pci": PCI, "fan_curve": "40:30, 60:50"})
+    assert r.status_code == 200 and sent[-1] == ("set-fan", PCI, "fan_curve=40:30,60:50")
+    assert authed_client.post(f"{base}/dgpu-fan", data={"pci": PCI, "fan_minimum_pwm": "3x"}).status_code == 400
+    assert authed_client.post(f"{base}/dgpu-fan", data={"pci": PCI, "fan_curve": "40:30:1"}).status_code == 400
+    assert authed_client.post(f"{base}/dgpu-fan", data={"pci": PCI}).status_code == 400
+    assert authed_client.post(f"{base}/dgpu-fan-reset", data={"pci": PCI}).status_code == 200
+    assert sent[-1] == ("reset-fan", PCI) and len(sent) == 3

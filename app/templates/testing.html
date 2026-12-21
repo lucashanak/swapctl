@@ -461,7 +461,36 @@ function memSlots(url) {
         </div>
       </form>
       {% endif %}
-      <div class="text-[9px] text-slate-500 mt-1.5">Fan: {{ c.fan_mode or 'n/a' }} (firmware curve){% if not c.overdrive %} · OverDrive off: undervolt, clock limits and fan curve need <span class="font-mono">amdgpu.ppfeaturemask</span> bit 0x4000 and a reboot{% endif %}</div>
+      {% set fan = c.fan or {} %}
+      {% set fan_saved = (c.saved or {}).get('fan') or {} %}
+      {% if fan.range %}
+      <form hx-post="{{ root_path }}/api/power/dgpu-fan" hx-swap="none" class="mt-2 border-t border-slate-700 pt-2">
+        <input type="hidden" name="pci" value="{{ c.pci }}">
+        <div class="text-[10px] text-slate-400 mb-1" title="gpu_od/fan_ctrl; values outside the card's range are refused, not clamped">Fans <span class="text-[9px] text-slate-500">(empty = unchanged; applied, then saved for boot)</span></div>
+        {% for key, label, unit in [('acoustic_limit_rpm_threshold', 'Max RPM', 'RPM'), ('acoustic_target_rpm_threshold', 'Target RPM', 'RPM'), ('fan_target_temperature', 'Target temp', 'C'), ('fan_minimum_pwm', 'Min speed', '%'), ('fan_zero_rpm_enable', 'Zero RPM', '0/1'), ('fan_zero_rpm_stop_temperature', 'Zero RPM below', 'C')] %}{% if fan.range[key] %}
+        <div class="flex gap-1.5 items-center mt-1">
+          <label class="text-[10px] text-slate-400 w-20">{{ label }}</label>
+          <input type="number" name="{{ key }}" placeholder="{{ fan[key] }}" min="{{ fan.range[key][0] }}" max="{{ fan.range[key][1] }}" step="1"
+                 class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono">
+          <span class="text-[9px] text-slate-500">{{ unit }} · now <span class="font-mono text-slate-300">{{ fan[key] }}</span> · range {{ fan.range[key][0] }}–{{ fan.range[key][1] }}{% if key in fan_saved %} · saved <span class="font-mono">{{ fan_saved[key] }}</span>{% endif %}</span>
+        </div>
+        {% endif %}{% endfor %}
+        {% if fan.range.fan_curve %}
+        {% set fc = fan.range.fan_curve %}
+        <div class="flex gap-1.5 items-center mt-1" title="every point as hotspot C:speed %, temperatures rising; a curve puts the firmware in manual fan mode, the RPM / target / min settings put it back in auto">
+          <label class="text-[10px] text-slate-400 w-20">Curve</label>
+          <input type="text" name="fan_curve" placeholder="{% for t, p in fan.fan_curve %}{{ t }}:{{ p }}{% if not loop.last %},{% endif %}{% endfor %}"
+                 class="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono">
+        </div>
+        <div class="text-[9px] text-slate-500 mt-0.5 ml-[5.4rem]">{{ fan.fan_curve|length }} points C:% · {{ fc.temp[0] }}–{{ fc.temp[1] }} C, {{ fc.pct[0] }}–{{ fc.pct[1] }} % · all 0:0 = firmware auto{% if fan_saved.fan_curve %} · saved <span class="font-mono">{% for t, p in fan_saved.fan_curve %}{{ t }}:{{ p }}{% if not loop.last %},{% endif %}{% endfor %}</span>{% endif %}</div>
+        {% endif %}
+        <div class="flex gap-1 mt-1.5">
+          <button type="submit" class="ml-auto px-1.5 py-0.5 text-[10px] rounded bg-emerald-900 hover:bg-emerald-800 text-emerald-200">Set</button>
+          <button type="button" hx-post="{{ root_path }}/api/power/dgpu-fan-reset" hx-swap="none" hx-confirm="Reset the fans to stock and forget the saved values?" class="px-1.5 py-0.5 text-[10px] rounded bg-slate-700 hover:bg-slate-600 text-slate-200">Reset fans to stock</button>
+        </div>
+      </form>
+      {% endif %}
+      <div class="text-[9px] text-slate-500 mt-1.5">Fan: {{ c.fan_mode or 'n/a' }}{% if not c.fan %} (firmware curve){% endif %}{% if not c.overdrive %} · OverDrive off: undervolt, clock limits and fan curve need <span class="font-mono">amdgpu.ppfeaturemask</span> bit 0x4000 and a reboot{% endif %}</div>
       <form hx-post="{{ root_path }}/api/power/dgpu-reset" hx-swap="none" class="mt-2">
         <input type="hidden" name="pci" value="{{ c.pci }}">
         <button type="submit" class="px-2 py-1 text-[10px] rounded bg-slate-700 hover:bg-slate-600 text-slate-200 w-full">Reset to defaults</button>

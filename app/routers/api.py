@@ -1374,6 +1374,49 @@ def power_dgpu_od_reset(request: Request, pci: str = Form(...)):
     return _dgpu_result(request, power.reset_dgpu_od(pci))
 
 
+@router.post("/power/dgpu-fan")
+def power_dgpu_fan(request: Request, pci: str = Form(...),
+                   acoustic_limit_rpm_threshold: str = Form(default=""),
+                   acoustic_target_rpm_threshold: str = Form(default=""),
+                   fan_target_temperature: str = Form(default=""),
+                   fan_minimum_pwm: str = Form(default=""),
+                   fan_zero_rpm_enable: str = Form(default=""),
+                   fan_zero_rpm_stop_temperature: str = Form(default=""),
+                   fan_curve: str = Form(default="")):
+    """Fan control (gpu_od/fan_ctrl): the acoustic limit / target (RPM), target
+    temperature (C), minimum PWM (%), zero RPM on/off and stop temperature, and
+    the fan curve as "TEMP:PCT,..." with every point. Empty fields are left as
+    they are; the rest is checked by dgpuctl against the card's live range,
+    applied, and saved for boot."""
+    from .. import power
+    values: dict = {}
+    for key, raw in (("acoustic_limit_rpm_threshold", acoustic_limit_rpm_threshold),
+                     ("acoustic_target_rpm_threshold", acoustic_target_rpm_threshold),
+                     ("fan_target_temperature", fan_target_temperature),
+                     ("fan_minimum_pwm", fan_minimum_pwm),
+                     ("fan_zero_rpm_enable", fan_zero_rpm_enable),
+                     ("fan_zero_rpm_stop_temperature", fan_zero_rpm_stop_temperature)):
+        if raw.strip():
+            try:
+                values[key] = int(raw.strip())
+            except ValueError:
+                raise HTTPException(400, f"invalid {key}: {raw!r}")
+    if fan_curve.strip():
+        try:
+            values["fan_curve"] = [[int(t), int(p)] for t, p in
+                                   (pt.split(":") for pt in fan_curve.replace(" ", "").split(","))]
+        except ValueError:
+            raise HTTPException(400, f"invalid fan_curve: {fan_curve!r} (TEMP:PCT,...)")
+    return _dgpu_result(request, power.set_dgpu_fan(pci, values))
+
+
+@router.post("/power/dgpu-fan-reset")
+def power_dgpu_fan_reset(request: Request, pci: str = Form(...)):
+    """Fans back to the card's stock settings, and forget the saved ones."""
+    from .. import power
+    return _dgpu_result(request, power.reset_dgpu_fan(pci))
+
+
 @router.post("/power/dgpu-reset")
 def power_dgpu_reset(request: Request, pci: str = Form(...)):
     from .. import power

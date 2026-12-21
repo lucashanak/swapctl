@@ -338,6 +338,42 @@ def reset_dgpu_od(pci: str) -> dict:
     return _bad_pci(pci) or _dgpuctl("reset-od", pci)
 
 
+# Fan-control keys dgpuctl accepts (the gpu_od/fan_ctrl file names); checked
+# there against the card's live OD_RANGE too. fan_curve is [[temp C, speed %], ..].
+DGPU_FAN_KEYS = ("acoustic_limit_rpm_threshold", "acoustic_target_rpm_threshold",
+                 "fan_target_temperature", "fan_minimum_pwm",
+                 "fan_zero_rpm_enable", "fan_zero_rpm_stop_temperature", "fan_curve")
+
+
+def _small_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and -100_000 < v < 100_000
+
+
+def set_dgpu_fan(pci: str, values: dict) -> dict:
+    """values: any of DGPU_FAN_KEYS as ints; fan_curve as a list of [temp, pct]."""
+    if not values:
+        return {"ok": False, "error": "no fan setting given"}
+    args = []
+    for key, v in values.items():
+        if key not in DGPU_FAN_KEYS:
+            return {"ok": False, "error": f"invalid fan setting: {key!r}"}
+        if key == "fan_curve":
+            if (not isinstance(v, (list, tuple)) or not 0 < len(v) <= 16
+                    or not all(isinstance(pt, (list, tuple)) and len(pt) == 2
+                               and all(map(_small_int, pt)) for pt in v)):
+                return {"ok": False, "error": f"invalid fan_curve: {v!r}"}
+            args.append("fan_curve=" + ",".join(f"{t}:{p}" for t, p in v))
+        elif not _small_int(v):
+            return {"ok": False, "error": f"invalid {key}: {v!r}"}
+        else:
+            args.append(f"{key}={v}")
+    return _bad_pci(pci) or _dgpuctl("set-fan", pci, *args)
+
+
+def reset_dgpu_fan(pci: str) -> dict:
+    return _bad_pci(pci) or _dgpuctl("reset-fan", pci)
+
+
 def reset_dgpu(pci: str) -> dict:
     return _bad_pci(pci) or _dgpuctl("reset", pci)
 
