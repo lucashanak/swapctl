@@ -316,7 +316,7 @@ def fingerprint(model_id: str) -> dict:
     fp: dict = {"swapctl_commit": git_commit(), "ryzenadj": ryzenadj_limits()}
     try:
         from . import swap_config
-        entry = (swap_config.load().get("models") or {}).get(model_id) or {}
+        entry = swap_config.all_models().get(model_id) or {}
         cmd = str(entry.get("cmd") or "")
         fp["cmd"] = cmd
         extra_env = entry.get("env") or []

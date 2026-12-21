@@ -207,8 +207,8 @@ def _memory_for(proxy: str) -> tuple[dict[str, dict[str, int]], int | None]:
     return process_devices(pid) if pid else ({}, None)
 
 
-async def _slots_for(client: httpx.AsyncClient, model_id: str) -> list[dict]:
-    url = f"{settings.swap_endpoint.rstrip('/')}/upstream/{model_id}/slots"
+async def _slots_for(client: httpx.AsyncClient, model_id: str, base: str | None = None) -> list[dict]:
+    url = f"{(base or settings.swap_endpoint).rstrip('/')}/upstream/{model_id}/slots"
     try:
         resp = await client.get(url)
         if resp.status_code != 200:
@@ -218,8 +218,8 @@ async def _slots_for(client: httpx.AsyncClient, model_id: str) -> list[dict]:
         return []
 
 
-async def _metrics_for(client: httpx.AsyncClient, model_id: str) -> dict[str, float]:
-    url = f"{settings.swap_endpoint.rstrip('/')}/upstream/{model_id}/metrics"
+async def _metrics_for(client: httpx.AsyncClient, model_id: str, base: str | None = None) -> dict[str, float]:
+    url = f"{(base or settings.swap_endpoint).rstrip('/')}/upstream/{model_id}/metrics"
     try:
         resp = await client.get(url)
         return parse_metrics(resp.text) if resp.status_code == 200 else {}
@@ -268,7 +268,8 @@ def fit_preview(free_mb: int | None, running: set[str],
     against the free memory of the card each one runs on."""
     try:
         from . import swap_config
-        blocks = dict(swap_config.load().get("models") or {})
+        blocks = swap_config.all_models()
+        on_xtx = swap_config.xtx_model_ids()
         sizes = swap_config._model_sizes(blocks)
     except Exception:
         return []
@@ -276,7 +277,7 @@ def fit_preview(free_mb: int | None, running: set[str],
     for mid, b in sizes.items():
         if mid in running:
             continue
-        dgpu = swap_config._is_dgpu_block(blocks.get(mid) or {})
+        dgpu = mid in on_xtx or swap_config._is_dgpu_block(blocks.get(mid) or {})
         free = dgpu_free_mb if dgpu else free_mb
         out.append({"model_id": mid, "est_mb": b // _MIB, "device": "dgpu" if dgpu else "igpu",
                     "fits": free is not None and b // _MIB <= free})
@@ -302,21 +303,26 @@ def _gpu_pools() -> list[dict]:
 
 async def collect() -> dict:
     cards, pools = await asyncio.to_thread(_gpu_pools)
-    base = settings.swap_endpoint.rstrip("/")
+    from . import system
+    # Every instance: the main llama-swap's /running does not list the models
+    # of its discrete-card peer, and their slots are proxied by the peer.
+    bases = await asyncio.to_thread(system.swap_endpoints)
     async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT_S) as client:
-        try:
-            resp = await client.get(f"{base}/running")
-            items = resp.json().get("running", [])
-            running = [r for r in items if isinstance(r, dict)
-                       and isinstance(r.get("model"), str) and r.get("state") in (None, "ready")]
-        except (httpx.HTTPError, ValueError, AttributeError):
-            running = []
+        running = []
+        for base in bases:
+            try:
+                resp = await client.get(f"{base}/running")
+                items = resp.json().get("running", [])
+                running += [{**r, "_base": base} for r in items if isinstance(r, dict)
+                            and isinstance(r.get("model"), str) and r.get("state") in (None, "ready")]
+            except (httpx.HTTPError, ValueError, AttributeError):
+                pass
         slot_kind = [_kind(r.get("cmd") or "") == "slots" for r in running]
         mems, slots, metrics = await asyncio.gather(
             asyncio.gather(*(asyncio.to_thread(_memory_for, r.get("proxy") or "") for r in running)),
-            asyncio.gather(*(_slots_for(client, r["model"]) if k else _no_slots()
+            asyncio.gather(*(_slots_for(client, r["model"], r["_base"]) if k else _no_slots()
                              for r, k in zip(running, slot_kind))),
-            asyncio.gather(*(_metrics_for(client, r["model"]) if k else _no_metrics()
+            asyncio.gather(*(_metrics_for(client, r["model"], r["_base"]) if k else _no_metrics()
                              for r, k in zip(running, slot_kind))),
         )
     igpu_pci = next((p["pci"] for p in pools if p["integrated"]), None)

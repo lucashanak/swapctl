@@ -197,3 +197,34 @@ def test_pid_for_port_finds_own_listener():
         s.bind(("127.0.0.1", 0))
         s.listen()
         assert memslots.pid_for_port(s.getsockname()[1]) == os.getpid()
+
+
+def test_collect_reads_the_discrete_card_instance_too(monkeypatch):
+    """The main llama-swap's /running does not list its peer's models; their
+    slots and metrics are proxied by the peer, not by the main instance."""
+    from app import system
+    monkeypatch.setattr(system, "swap_endpoints", lambda: ["http://main:8080", "http://xtx:8081"])
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.url.host}{request.url.path}")
+        if request.url.path == "/running":
+            model = "g1" if request.url.host == "main" else "cr"
+            cmd = "/opt/gufo/gufo serve" if model == "g1" else "env SWAPCTL_DEVICE=dgpu /opt/crimson/crimson-server"
+            return httpx.Response(200, json={"running": [
+                {"model": model, "state": "ready", "cmd": cmd, "proxy": "http://127.0.0.1:9001"}]})
+        if request.url.path.endswith("/slots"):
+            return httpx.Response(200, json=SLOTS)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(memslots.httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
+    monkeypatch.setattr(memslots, "_memory_for", lambda proxy: ({}, None))
+    monkeypatch.setattr(memslots, "_gpu_pools", lambda: ([], []))
+    monkeypatch.setattr(memslots, "fit_preview", lambda free, running, dfree=None: [])
+    import asyncio
+    d = asyncio.run(memslots.collect())
+    assert [m["model_id"] for m in d["models"]] == ["g1", "cr"]
+    assert "xtx/upstream/cr/slots" in seen and "main/upstream/cr/slots" not in seen
+    assert "main/upstream/g1/slots" in seen

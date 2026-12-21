@@ -14,9 +14,10 @@ from pathlib import Path
 
 from . import registry, swap_config
 
-_MODEL_FLAG = re.compile(r"--model\s+(\S+)")
+# citri spells it -m; "-md" (a draft) must not match.
+_MODEL_FLAG = re.compile(r"(?:^|\s)(?:--model|-m)\s+(\S+)")
 _MMPROJ_FLAG = re.compile(r"--mmproj\s+(\S+)")
-_CTX_FLAG = re.compile(r"--ctx-size\s+(\d+)")
+_CTX_FLAG = re.compile(r"(?:^|\s)(?:--ctx-size|--context|--ctx|-c)\s+(\d+)")
 _REASONING_FLAG = re.compile(r"--reasoning-format\s+(\S+)")
 _SPEC_DEFAULT_FLAG = re.compile(r"--spec-default")
 _DRAFT_FLAG = re.compile(r"-md\s+(\S+)")
@@ -47,6 +48,24 @@ def _ctime_iso(path: Path) -> str:
         return datetime.now(timezone.utc).isoformat()
 
 
+def sync_xtx_models() -> int:
+    """Add registry entries for the discrete-card instance's models.
+
+    Separate from sync_from_config on purpose: that one also syncs NPU models,
+    which may rewrite the main config, and registering a dGPU model must never
+    reload the iGPU fleet. Returns count added."""
+    p = swap_config.xtx_path()
+    if p is None:
+        return 0
+    try:
+        models = dict(swap_config.load(p).get("models") or {})
+    except Exception:
+        return 0
+    added = _register_missing(models)
+    _sync_draft_fields({"models": models})
+    return added
+
+
 def sync_from_config() -> int:
     """Add registry entries for any config models not yet tracked. Returns count added."""
     try:
@@ -56,6 +75,17 @@ def sync_from_config() -> int:
     models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, dict):
         return 0
+    added = _register_missing(models)
+    _sync_draft_fields(data)
+    try:
+        from . import swap_config
+        swap_config.sync_npu_models()
+    except Exception:
+        pass
+    return added
+
+
+def _register_missing(models: dict) -> int:
     known = {r.model_id for r in registry.list_all()}
     added = 0
     for model_id, block in models.items():
@@ -99,12 +129,6 @@ def sync_from_config() -> int:
         )
         registry.upsert(record)
         added += 1
-    _sync_draft_fields(data)
-    try:
-        from . import swap_config
-        swap_config.sync_npu_models()
-    except Exception:
-        pass
     return added
 
 

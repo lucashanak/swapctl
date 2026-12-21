@@ -1,6 +1,7 @@
 """Thin wrapper around huggingface_hub."""
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -400,12 +401,28 @@ class DownloadCancelled(Exception):
     pass
 
 
+def list_repo_all_files(repo_id: str, revision: str) -> list[tuple[str, int]]:
+    """Every file of a repo at a revision, as (path, size), whatever its type."""
+    try:
+        info = _api().repo_info(repo_id=repo_id, revision=revision, files_metadata=True)
+    except HfHubHTTPError as exc:
+        raise DownloadError(f"HF repo_info failed: {exc}") from exc
+    out = []
+    for sibling in getattr(info, "siblings", []) or []:
+        name = getattr(sibling, "rfilename", None) or getattr(sibling, "filename", "")
+        if name:
+            out.append((name, int(getattr(sibling, "size", 0) or 0)))
+    return out
+
+
 def download_file(
     repo_id: str,
     filename: str,
     dest_dir: Path,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], str | None] | None = None,
+    revision: str | None = None,
+    keep_path: bool = False,
 ) -> Path:
     """Download a single file from a repo into dest_dir. Returns the local path.
 
@@ -416,7 +433,8 @@ def download_file(
     cancel_check: callable returning "cancel"/"pause" to stop, or None to continue.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    path = _download_throttled(repo_id, filename, dest_dir, cancel_check)
+    path = _download_throttled(repo_id, filename, dest_dir, cancel_check,
+                               revision=revision, keep_path=keep_path)
     if progress_cb is not None:
         try:
             size = path.stat().st_size
@@ -431,6 +449,8 @@ def _download_throttled(
     filename: str,
     dest_dir: Path,
     cancel_check: Callable[[], str | None] | None = None,
+    revision: str | None = None,
+    keep_path: bool = False,
 ) -> Path:
     """Chunked download with resume, cancel/pause, and optional speed throttling.
 
@@ -440,7 +460,7 @@ def _download_throttled(
     import requests
     from .config import get_dl_speed_limit
 
-    url = hf_hub_url(repo_id=repo_id, filename=filename)
+    url = hf_hub_url(repo_id=repo_id, filename=filename, revision=revision)
     # HfApi().token is only the constructor argument (None here), not the saved
     # login, so gated repos got no Authorization header and 401'd. get_token()
     # resolves HF_TOKEN and the cached token the same way hf_hub_download does.
@@ -449,7 +469,10 @@ def _download_throttled(
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    dest_path = dest_dir / Path(filename).name
+    # keep_path keeps the repo's subdirectories (a whole-repo fetch); an
+    # install flattens split GGUF parts into the model directory.
+    dest_path = dest_dir / (filename if keep_path else Path(filename).name)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.exists() and dest_path.stat().st_size > 0:
         return dest_path
 
@@ -514,6 +537,8 @@ def _download_throttled(
 
 _PARALLEL_MIN_BYTES = 512 * 1024 * 1024
 _PART_BYTES = 64 * 1024 * 1024
+# Assembly pace: one 64 MiB part per 0.2 s caps the copy at ~320 MB/s.
+_ASSEMBLE_SECONDS_PER_PART = 0.2
 _PART_WORKERS = 6
 _PART_MIN_RATE = 1_500_000  # bytes/s; a slower connection is dropped and the part retried
 _PART_STALL_S = 25.0
@@ -583,23 +608,43 @@ def _download_parallel(url: str, headers: dict, dest_path: Path, total: int,
     parts_dir.mkdir(parents=True, exist_ok=True)
     n = (total + _PART_BYTES - 1) // _PART_BYTES
     jobs = [(parts_dir / f"{i:05d}", i * _PART_BYTES, min((i + 1) * _PART_BYTES, total) - 1) for i in range(n)]
+    tmp_path = dest_path.with_suffix(dest_path.suffix + ".incomplete")
+    # An interrupted assembly left the first parts in tmp_path and deleted them.
+    # Parts are copied in order, so the first part still on disk says where to
+    # resume; anything after that offset may be a half-copied part.
+    first = 0
+    if tmp_path.exists():
+        left = [int(p.name) for p in parts_dir.iterdir() if p.name.isdigit()]
+        first = min(left) if left else n
+        with open(tmp_path, "r+b") as f:
+            f.truncate(jobs[first][1] if first < n else total)
+    jobs = jobs[first:]
     with ThreadPoolExecutor(max_workers=_PART_WORKERS) as ex:
         for fut in [ex.submit(_fetch_part, url, headers, p, a, b, cancel_check) for p, a, b in jobs]:
             fut.result()
-    tmp_path = dest_path.with_suffix(dest_path.suffix + ".incomplete")
-    with open(tmp_path, "wb") as dst:
+    # Each part is deleted once copied, so a 200 GB file needs one part of
+    # headroom while it is assembled, not a second copy of itself. After a crash
+    # the next run resumes the assembly from the first part still on disk.
+    # Paced and synced per part: an unpaced 200 GB copy filled the pool's dirty
+    # data and stalled every other writer on the host (journald included).
+    with open(tmp_path, "ab") as dst:
         for p, _, _ in jobs:
+            t0 = _time.monotonic()
             with open(p, "rb") as src:
                 while True:
                     b = src.read(8 << 20)
                     if not b:
                         break
                     dst.write(b)
+            dst.flush()
+            os.fsync(dst.fileno())
+            p.unlink()
+            pause = _ASSEMBLE_SECONDS_PER_PART - (_time.monotonic() - t0)
+            if pause > 0:
+                _time.sleep(pause)
     if tmp_path.stat().st_size != total:
         raise DownloadError(f"assembled {dest_path.name}: {tmp_path.stat().st_size} != {total} bytes")
     tmp_path.rename(dest_path)
-    for p, _, _ in jobs:
-        p.unlink(missing_ok=True)
     parts_dir.rmdir()
     return dest_path
 

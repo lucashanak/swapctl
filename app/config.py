@@ -78,6 +78,13 @@ class Settings:
     swap_watch_config: bool = field(
         default_factory=lambda: _env("SWAPCTL_SWAP_WATCH_CONFIG", "0") not in ("0", "", "false", "False"))
     swap_endpoint: str = field(default_factory=lambda: _env("SWAPCTL_ENDPOINT", "http://127.0.0.1:8080"))
+    # A second llama-swap for models on a discrete card (eGPU), with its own
+    # config, endpoint and unit; the main one reaches it as a peer. Editing its
+    # config reloads only that instance, never the iGPU fleet. When the file
+    # does not exist there is no second instance and everything uses the main one.
+    swap_xtx_config_path: Path = field(default_factory=lambda: _env_path("SWAPCTL_XTX_CONFIG_PATH", "/etc/llama-swap/xtx.yaml"))
+    swap_xtx_endpoint: str = field(default_factory=lambda: _env("SWAPCTL_XTX_ENDPOINT", "http://127.0.0.1:8081"))
+    swap_xtx_service: str = field(default_factory=lambda: _env("SWAPCTL_XTX_SERVICE", "llama-swap-xtx"))
     port_base: int = field(default_factory=lambda: _env_int("SWAPCTL_PORT_BASE", 9100))
     ctx_default: int = field(default_factory=lambda: _env_int("SWAPCTL_CTX_DEFAULT", 65536))
     # Questions per intelligence request. 1 disables batching. Only questions with a

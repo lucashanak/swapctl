@@ -82,6 +82,44 @@ def _path() -> Path:
     return settings.swap_config_path
 
 
+def xtx_path() -> Path | None:
+    """The discrete-card instance's config, or None when there is none."""
+    p = settings.swap_xtx_config_path
+    return p if p.is_file() else None
+
+
+def xtx_model_ids() -> set[str]:
+    p = xtx_path()
+    if p is None:
+        return set()
+    try:
+        return {str(m) for m in (load(p).get("models") or {})}
+    except ConfigError:
+        return set()
+
+
+def path_for(model_id: str) -> Path:
+    """The config file that declares this model. Anything not in the
+    discrete-card config is the main config's, including new models."""
+    if model_id in xtx_model_ids():
+        return xtx_path() or _path()
+    return _path()
+
+
+def all_models() -> dict:
+    """model_id -> block over both configs. Readers only: write through
+    path_for(), so an edit never lands in the wrong instance's file."""
+    out = dict(load().get("models") or {})
+    p = xtx_path()
+    if p is not None:
+        try:
+            for mid, blk in (load(p).get("models") or {}).items():
+                out.setdefault(mid, blk)
+        except ConfigError:
+            pass
+    return out
+
+
 def load(path: Path | None = None) -> CommentedMap:
     """Read config.yaml and return its ruamel structure."""
     target = path or _path()
@@ -159,17 +197,28 @@ def _collect_cmd_strings(data: CommentedMap) -> list[str]:
     return out
 
 
+_PROXY_PORT_RE = re.compile(r":(\d{2,5})(?:/|$)")
+
+
 def next_free_port(base: int | None = None, path: Path | None = None) -> int:
-    """Return the next free port scanning --port flags in existing cmd strings."""
+    """Return the next free port scanning --port flags and proxy URLs.
+
+    Without an explicit path both instances' configs count: a port taken on the
+    discrete card is just as taken (the two share one host)."""
     start = base if base is not None else settings.port_base
-    data = load(path)
+    paths = [path] if path is not None else [_path()] + ([xtx_path()] if xtx_path() else [])
     used: set[int] = set()
-    for cmd in _collect_cmd_strings(data):
-        for m in _PORT_RE.finditer(cmd):
-            try:
+    for p in paths:
+        data = load(p)
+        for cmd in _collect_cmd_strings(data):
+            for m in _PORT_RE.finditer(cmd):
                 used.add(int(m.group(1)))
-            except ValueError:
-                continue
+        # Not every engine takes --port (citri: --listen host:port); the proxy
+        # URL names the port either way.
+        for block in (data.get("models") or {}).values():
+            m = _PROXY_PORT_RE.search(str((block or {}).get("proxy") or "")) if isinstance(block, dict) else None
+            if m:
+                used.add(int(m.group(1)))
     for port in range(start, start + _PORT_CAP + 1):
         if port not in used:
             return port
@@ -376,14 +425,26 @@ def add_model(
     sampling_repeat_penalty: float = 1.1,
     path: Path | None = None,
     parallel: int | None = None,
+    device: str = "",
 ) -> None:
     """Insert or replace a model block under `models:` and save.
 
     `parallel` is opt-in concurrency: llama-server splits --ctx-size across
     slots, so leaving it None keeps the model's full declared context.
+
+    device="dgpu" puts the model on the discrete card: its cmd carries the
+    marker and, unless a path is given, it goes into the discrete-card
+    instance's config, so adding it does not reload the iGPU fleet.
     """
     if not model_id:
         raise ConfigError("model_id must be non-empty")
+    if device not in ("", "igpu", "dgpu"):
+        raise ConfigError(f"unknown device: {device!r} (use igpu or dgpu)")
+    if device == "dgpu" and path is None:
+        path = xtx_path()
+        if path is None:
+            raise ConfigError(
+                f"no discrete-card config at {settings.swap_xtx_config_path}")
     data = load(path)
     models = data.get("models")
     if not isinstance(models, CommentedMap):
@@ -412,6 +473,8 @@ def add_model(
             cmd = _inject_backend_flags(cmd, _backend_def)
     except Exception:
         pass
+    if device == "dgpu" and DGPU_MARKER not in cmd:
+        cmd = f"env {DGPU_MARKER} {cmd}"
     block["cmd"] = cmd
     block["proxy"] = f"http://127.0.0.1:{port}"
     models[model_id] = block
@@ -513,8 +576,8 @@ def _purge_matrix_refs(data: dict, model_id: str) -> None:
             del sets[name]
 
 
-# llama.cpp spells it --ctx-size / -c, gufo --context.
-_CTX_RE = re.compile(r"((?:^|\s)(?:--ctx-size|--context|-c)\s+)\d+")
+# llama.cpp spells it --ctx-size / -c, gufo --context, crimson --ctx.
+_CTX_RE = re.compile(r"((?:^|\s)(?:--ctx-size|--context|--ctx|-c)\s+)\d+")
 
 
 def update_ctx_size(model_id: str, ctx_size: int, path: Path | None = None) -> None:
@@ -527,7 +590,7 @@ def update_ctx_size(model_id: str, ctx_size: int, path: Path | None = None) -> N
     cmd = block.get("cmd", "")
     new_cmd, n = _CTX_RE.subn(lambda m: f"{m.group(1)}{ctx_size}", cmd, count=1)
     if n == 0:
-        raise ConfigError(f"no context flag (--ctx-size/--context/-c) in cmd for {model_id!r}")
+        raise ConfigError(f"no context flag (--ctx-size/--context/--ctx/-c) in cmd for {model_id!r}")
     block["cmd"] = new_cmd
     save(data, path)
 
@@ -826,7 +889,7 @@ _KV_TYPE_FACTOR = {
 }
 _KV_DEFAULT_FACTOR = _KV_TYPE_FACTOR["f16"]
 
-_CTX_VAL_RE = re.compile(r"(?:^|\s)(?:--ctx-size|--context|-c)\s+(\d+)")
+_CTX_VAL_RE = re.compile(r"(?:^|\s)(?:--ctx-size|--context|--ctx|-c)\s+(\d+)")
 _CTX_CACHE: dict = {}
 
 
@@ -837,15 +900,16 @@ def config_ctx_sizes(path: Path | None = None) -> dict[str, int]:
         st = target.stat()
     except OSError:
         return {}
-    key = (str(target), st.st_mtime_ns, st.st_size)
-    if _CTX_CACHE.get("key") == key:
-        return dict(_CTX_CACHE["val"])
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _CTX_CACHE.get(str(target))
+    if hit and hit[0] == key:
+        return dict(hit[1])
     out: dict[str, int] = {}
     for mid, blk in (load(target).get("models") or {}).items():
         m = _CTX_VAL_RE.search(str((blk or {}).get("cmd") or ""))
         if m:
             out[str(mid)] = int(m.group(1))
-    _CTX_CACHE.update(key=key, val=out)
+    _CTX_CACHE[str(target)] = (key, out)
     return dict(out)
 
 
@@ -859,7 +923,12 @@ def sync_registry_ctx(path: Path | None = None) -> list[str]:
 
     from . import registry
 
-    ctx = config_ctx_sizes(path)
+    if path is not None:
+        ctx = config_ctx_sizes(path)
+    else:
+        xp = xtx_path()
+        ctx = config_ctx_sizes(xp) if xp else {}
+        ctx.update(config_ctx_sizes())
     changed: list[str] = []
     for r in registry.list_all():
         c = ctx.get(r.model_id)
@@ -1323,12 +1392,11 @@ def detect_model_backend(model_id: str, path: Path | None = None) -> str:
 
 
 def detect_all_backends(path: Path | None = None) -> dict[str, str]:
-    """Return {model_id: backend_id} for all models.
+    """Return {model_id: backend_id} for all models (both configs without a path).
 
     Uses binary basename → registry id mapping.
     """
-    data = load(path)
-    models = data.get("models") or {}
+    models = (load(path).get("models") or {}) if path is not None else all_models()
     return {
         mid: _detect_backend(block.get("cmd", ""))
         for mid, block in models.items() if isinstance(block, dict)

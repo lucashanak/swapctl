@@ -45,6 +45,12 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         log.warning("registry bootstrap skipped: %s", exc)
     try:
+        added = bootstrap.sync_xtx_models()
+        if added:
+            log.info("registry bootstrapped %d discrete-card model(s)", added)
+    except Exception as exc:
+        log.warning("discrete-card registry bootstrap skipped: %s", exc)
+    try:
         n = downloader.load_persisted()
         if n:
             log.info("loaded %d persisted job record(s); active jobs marked interrupted", n)

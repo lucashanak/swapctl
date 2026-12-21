@@ -22,6 +22,8 @@ from .validation import (
     valid_filename,
     valid_model_id,
     valid_repo_id,
+    valid_repo_path,
+    valid_revision,
 )
 
 log = logging.getLogger("swapctl.downloader")
@@ -250,6 +252,7 @@ async def _do_install(
     mmproj_filename: str | None,
     model_id: str,
     ctx_size: int,
+    device: str = "",
 ) -> None:
     _set(job_id, status="running")
     try:
@@ -258,6 +261,7 @@ async def _do_install(
         _set(job_id, status="error", error=str(exc))
         return
     bak_path: Path | None = None
+    cfg: Path | None = None
     config_written = False
     registry_written = False
     dir_created = False
@@ -306,7 +310,12 @@ async def _do_install(
             size_bytes = total_weight_bytes
             no_mmap = size_bytes > _LARGE_FILE_BYTES
             port = swap_config.next_free_port(settings.port_base)
-            bak_path = swap_config.backup()
+            # A discrete-card model goes into that instance's config, so the
+            # install does not reload the iGPU fleet.
+            cfg = swap_config.xtx_path() if device == "dgpu" else None
+            if device == "dgpu" and cfg is None:
+                raise ConfigError("device=dgpu but there is no discrete-card config")
+            bak_path = swap_config.backup(cfg)
             swap_config.add_model(
                 model_id=model_id,
                 gguf_path=gguf_path,
@@ -314,6 +323,8 @@ async def _do_install(
                 port=port,
                 ctx_size=ctx_size,
                 no_mmap=no_mmap,
+                device=device,
+                path=cfg,
             )
             config_written = True
             try:
@@ -339,7 +350,7 @@ async def _do_install(
             )
             registry.upsert(record)
             registry_written = True
-            system.restart_swap()
+            system.restart_swap(config_path=cfg)
             try:
                 from . import background
                 background.invalidate_now()
@@ -362,8 +373,8 @@ async def _do_install(
         message = str(exc) or exc.__class__.__name__
         if config_written and bak_path is not None:
             try:
-                swap_config.restore_backup()
-                system.restart_swap()
+                swap_config.restore_backup(cfg)
+                system.restart_swap(config_path=cfg)
             except SwapctlError:
                 pass
         if registry_written:
@@ -409,6 +420,101 @@ async def _do_update(job_id: str, model_id: str) -> None:
         _set(job_id, status="error", error=str(exc) or exc.__class__.__name__)
 
 
+# Disk left free after a whole-repo fetch: models, builds and snapshots share the pool.
+_FETCH_HEADROOM_BYTES = 60 * 1024 ** 3
+
+
+def _parts_bytes(dest_path: Path) -> int:
+    """Bytes held in the .parts-<name>/ folder of an unfinished parallel download."""
+    parts_dir = dest_path.parent / f".parts-{dest_path.name}"
+    if not parts_dir.is_dir():
+        return 0
+    return sum(p.stat().st_size for p in parts_dir.iterdir() if p.is_file())
+
+
+async def _do_fetch(job_id: str, repo_id: str, revision: str, dest: str) -> None:
+    """Download every file of a repo at a pinned revision into models_dir/dest.
+
+    For engines that read a whole repo (EXL3 safetensors and the like): the
+    files land as the repo lays them out, and nothing is registered or added
+    to llama-swap. Finished files are skipped, so a re-run resumes.
+    """
+    _set(job_id, status="running")
+    poll_task: asyncio.Task | None = None
+    try:
+        dest_dir = safe_child_dir(settings.models_dir, dest)
+        files = hf_client.list_repo_all_files(repo_id, revision)
+        if not files:
+            raise DownloadError(f"{repo_id}@{revision[:8]} lists no files")
+        for name, _ in files:
+            valid_repo_path(name)
+        total = sum(size for _, size in files)
+        have = sum((dest_dir / name).stat().st_size for name, _ in files
+                   if (dest_dir / name).is_file())
+        # Parts of an unfinished parallel download are already on disk, and the
+        # assembly deletes each one as it copies it, so they need no new space.
+        have += sum(_parts_bytes(dest_dir / name) for name, _ in files
+                    if not (dest_dir / name).is_file())
+        free_gb, _ = system.disk_free_gb(settings.models_dir)
+        if total - have + _FETCH_HEADROOM_BYTES > free_gb * 1024 ** 3:
+            raise DownloadError(
+                f"insufficient disk: need {(total - have) // 1024**3} GB "
+                f"+ {_FETCH_HEADROOM_BYTES // 1024**3} GB headroom, have {free_gb} GB free")
+        _set(job_id, status="queued", bytes_total=total, bytes_done=have)
+        async with _INSTALL_SEMAPHORE:
+            signal = _CANCEL_FLAGS.pop(job_id, None)
+            if signal:
+                _set(job_id, status="error" if signal == "cancel" else "interrupted",
+                     error="cancelled by user" if signal == "cancel" else "paused by user")
+                return
+            _set(job_id, status="running")
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            poll_task = asyncio.create_task(_poll_dir(job_id, dest_dir))
+            loop = asyncio.get_running_loop()
+            # Small files first: config and index are there early to inspect.
+            ordered = sorted(files, key=lambda f: f[1])
+            for idx, (name, size) in enumerate(ordered, start=1):
+                _set(job_id, message=f"file {idx}/{len(ordered)}: {name}")
+                path = await loop.run_in_executor(
+                    None, lambda n=name: hf_client.download_file(
+                        repo_id, n, dest_dir, None, lambda: _CANCEL_FLAGS.get(job_id),
+                        revision=revision, keep_path=True))
+                if size and path.stat().st_size != size:
+                    raise DownloadError(f"{name}: {path.stat().st_size} != {size} bytes")
+        _set(job_id, status="done", bytes_done=total, message=f"{len(files)} files in {dest_dir}")
+    except hf_client.DownloadCancelled as exc:
+        _CANCEL_FLAGS.pop(job_id, None)
+        if str(exc) == "cancel":
+            _set(job_id, status="error", error="cancelled by user (files kept)")
+        else:
+            _set(job_id, status="interrupted", error="paused by user")
+    except Exception as exc:
+        _set(job_id, status="error",
+             error=(str(exc) or exc.__class__.__name__) + " (finished files kept; resume to continue)")
+    finally:
+        if poll_task is not None:
+            poll_task.cancel()
+            try:
+                await poll_task
+            except asyncio.CancelledError:
+                pass
+
+
+def start_fetch(repo_id: str, revision: str, dest: str) -> str:
+    """Schedule a whole-repo fetch and return the job id."""
+    valid_repo_id(repo_id)
+    valid_revision(revision)
+    valid_model_id(dest)
+    if dest in _ACTIVE_MODELS:
+        raise ConfigError(f"{dest!r} already has an active job")
+    _ACTIVE_MODELS.add(dest)
+    job_id = _new_job("fetch", dest, params={"repo_id": repo_id, "revision": revision, "dest": dest})
+    task = asyncio.create_task(_do_fetch(job_id, repo_id, revision, dest))
+    task.add_done_callback(_release(dest, job_id))
+    _TASKS[job_id] = task
+    return job_id
+
+
 def _release(model_id: str, job_id: str):
     def _done(task: asyncio.Task) -> None:
         _ACTIVE_MODELS.discard(model_id)
@@ -435,6 +541,7 @@ def start_install(
     mmproj_filename: str | None,
     model_id: str,
     ctx_size: int,
+    device: str = "",
 ) -> str:
     """Schedule an install coroutine and return the job id."""
     valid_repo_id(repo_id)
@@ -451,10 +558,11 @@ def start_install(
         "mmproj_filename": mmproj_filename,
         "model_id": model_id,
         "ctx_size": int(ctx_size),
+        "device": device,
     }
     job_id = _new_job("install", model_id, params=params)
     task = asyncio.create_task(
-        _do_install(job_id, repo_id, filename, mmproj_filename, model_id, ctx_size)
+        _do_install(job_id, repo_id, filename, mmproj_filename, model_id, ctx_size, device)
     )
     task.add_done_callback(_release(model_id, job_id))
     _TASKS[job_id] = task
@@ -481,9 +589,18 @@ def resume_job(job_id: str) -> str:
             _do_install(
                 job_id, params["repo_id"], params["filename"],
                 params.get("mmproj_filename"), params["model_id"],
-                int(params["ctx_size"]),
+                int(params["ctx_size"]), params.get("device") or "",
             )
         )
+        task.add_done_callback(_release(model_id, job_id))
+        _TASKS[job_id] = task
+        return job_id
+
+    if job.get("kind") == "fetch" and all(k in params for k in ("repo_id", "revision", "dest")):
+        _ACTIVE_MODELS.add(model_id)
+        _set(job_id, status="queued", error=None, message="resuming")
+        task = asyncio.create_task(
+            _do_fetch(job_id, params["repo_id"], params["revision"], params["dest"]))
         task.add_done_callback(_release(model_id, job_id))
         _TASKS[job_id] = task
         return job_id
@@ -537,14 +654,15 @@ def remove_model(model_id: str) -> None:
     """Synchronous remove: backup config, drop block, restart, delete files+registry."""
     valid_model_id(model_id)
     model_dir = safe_child_dir(settings.models_dir, model_id)
-    bak_path = swap_config.backup()
-    swap_config.remove_model(model_id)
+    cfg = swap_config.path_for(model_id)
+    bak_path = swap_config.backup(cfg)
+    swap_config.remove_model(model_id, path=cfg)
     try:
-        system.restart_swap()
+        system.restart_swap(config_path=cfg)
     except SwapctlError as exc:
         if bak_path is not None:
             try:
-                swap_config.restore_backup()
+                swap_config.restore_backup(cfg)
             except SwapctlError:
                 pass
         raise exc

@@ -437,7 +437,9 @@ def _servable_names() -> set[str] | None:
     """
     from . import swap_config
     try:
-        models = swap_config.load().get("models") or {}
+        # The discrete-card instance's models too: the main llama-swap routes
+        # their plain ids to its peer.
+        models = swap_config.all_models()
     except Exception:
         return None
     names: set[str] = set()

@@ -48,8 +48,9 @@ async def install(
     model_id: str = Form(...),
     ctx_size: int = Form(default=65536),
     mmproj_filename: str | None = Form(default=None),
+    device: str = Form(default=""),
 ):
-    from .. import downloader
+    from .. import downloader, swap_config
 
     try:
         repo_id = valid_repo_id(repo_id)
@@ -58,6 +59,10 @@ async def install(
         ctx_size = valid_ctx_size(int(ctx_size))
         if mmproj_filename:
             mmproj_filename = valid_filename(mmproj_filename)
+        if device not in ("", "igpu", "dgpu"):
+            raise ConfigError(f"unknown device: {device!r} (use igpu or dgpu)")
+        if device == "dgpu" and swap_config.xtx_path() is None:
+            raise ConfigError("device=dgpu but there is no discrete-card config")
     except ConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -68,10 +73,36 @@ async def install(
             mmproj_filename=mmproj_filename or None,
             model_id=model_id,
             ctx_size=ctx_size,
+            device=device,
         )
     except SwapctlError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Redirect": f"{PREFIX}/jobs/{job_id}"})
+    return JSONResponse({"job_id": job_id})
+
+
+@router.post("/fetch-repo")
+async def fetch_repo(
+    request: Request,
+    repo_id: str = Form(...),
+    revision: str = Form(...),
+    dest: str = Form(...),
+):
+    """Download a whole repo at a pinned commit into the models dir (no llama-swap entry)."""
+    from .. import downloader
+    from ..validation import valid_revision
+
+    try:
+        valid_repo_id(repo_id)
+        valid_revision(revision)
+        valid_model_id(dest)
+        job_id = downloader.start_fetch(repo_id, revision, dest)
+    except ConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SwapctlError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if _is_htmx(request):
         return Response(status_code=204, headers={"HX-Redirect": f"{PREFIX}/jobs/{job_id}"})
     return JSONResponse({"job_id": job_id})
@@ -152,7 +183,10 @@ def load_model(request: Request, model_id: str):
     except ConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    url = settings.swap_endpoint.rstrip("/") + "/v1/chat/completions"
+    from .. import system
+    # The instance that serves it: a discrete-card model loads on its own
+    # llama-swap, without a detour through the main one's peer routing.
+    url = system.endpoint_for(model_id) + "/v1/chat/completions"
     try:
         resp = httpx.post(
             url,
@@ -348,20 +382,23 @@ def edit_model(
         rec.system_prompt = sys_prompt
 
     if flags_to_update:
-        bak = swap_config.backup()
+        # Edit the file that declares the model: a discrete-card model's change
+        # reloads only that instance, never the iGPU fleet.
+        cfg = swap_config.path_for(model_id)
+        bak = swap_config.backup(cfg)
         try:
-            swap_config.update_model_flags(model_id, **flags_to_update)
+            swap_config.update_model_flags(model_id, path=cfg, **flags_to_update)
         except (ConfigError, SwapctlError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
-            system.restart_swap()
-            if not system.wait_swap_healthy(timeout_s=15.0):
+            system.restart_swap(model_id)
+            if not system.wait_swap_healthy(timeout_s=15.0, model_id=model_id):
                 raise SwapctlError("llama-swap did not come up after config change")
         except SwapctlError as exc:
             try:
-                swap_config.restore_backup()
-                system.restart_swap()
-                system.wait_swap_healthy(timeout_s=15.0)
+                swap_config.restore_backup(cfg)
+                system.restart_swap(model_id)
+                system.wait_swap_healthy(timeout_s=15.0, model_id=model_id)
             except Exception:
                 pass
             raise HTTPException(status_code=500, detail=f"{exc}; reverted") from exc
@@ -546,8 +583,9 @@ def lint_llama_swap_config(request: Request, strict: bool = False):
     from .. import swap_config
     from ..config_lint import lint_config, worst_level
 
+    # Both instances: they share the host, so a port clash across them is real.
     findings = lint_config(
-        swap_config.load(),
+        {"models": swap_config.all_models()},
         check_paths=strict,
         check_gguf=strict,
         binary_overrides=swap_config._registry_binary_overrides(),
@@ -653,27 +691,28 @@ def switch_model_backend(
         if backend not in compat_ids:
             raise HTTPException(status_code=400, detail=f"Backend {backend!r} is not compatible with {model_id!r}")
 
-    current = swap_config.detect_model_backend(model_id)
+    cfg = swap_config.path_for(model_id)
+    current = swap_config.detect_model_backend(model_id, path=cfg)
     if current == backend:
         if _is_htmx(request):
             return Response(status_code=204)
         return JSONResponse({"ok": True, "changed": False})
 
-    bak = swap_config.backup()
+    bak = swap_config.backup(cfg)
     try:
-        swap_config.switch_model_backend(model_id, backend)
+        swap_config.switch_model_backend(model_id, backend, path=cfg)
     except (ConfigError, SwapctlError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        system.restart_swap()
-        if not system.wait_swap_healthy(timeout_s=15.0):
+        system.restart_swap(model_id)
+        if not system.wait_swap_healthy(timeout_s=15.0, model_id=model_id):
             raise SwapctlError("llama-swap did not come up after backend switch")
     except SwapctlError as exc:
         try:
-            swap_config.restore_backup()
-            system.restart_swap()
-            system.wait_swap_healthy(timeout_s=15.0)
+            swap_config.restore_backup(cfg)
+            system.restart_swap(model_id)
+            system.wait_swap_healthy(timeout_s=15.0, model_id=model_id)
         except Exception:
             pass
         raise HTTPException(status_code=500, detail=f"{exc}; reverted") from exc

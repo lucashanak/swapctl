@@ -748,10 +748,12 @@ def run(model_id: str, preset: str = "quick",
         cancelled: Callable[[], bool] | None = None,
         base: str | None = None) -> dict:
     """Run one preset against a model and return the result (not stored)."""
-    from . import registry, swap_config
+    from . import registry, swap_config, system
 
     sections = plan(preset)
-    base = (base or settings.swap_endpoint).rstrip("/")
+    # The instance that serves the model: its /running and per-model unload
+    # do not see a peer's models through the main one.
+    base = (base or system.endpoint_for(model_id)).rstrip("/")
     total = _steps(preset)
     step = {"n": 0}
 
@@ -772,7 +774,7 @@ def run(model_id: str, preset: str = "quick",
                       "current": 0, "total": total, "percent": 0})
 
     rec = registry.get(model_id)
-    entry = (swap_config.load().get("models") or {}).get(model_id) or {}
+    entry = swap_config.all_models().get(model_id) or {}
     limits = engine_limits(str(entry.get("cmd") or ""), (rec.ctx_size if rec else 0) or 0)
     prompts = {c: load_prompt(c) for c in _cases(preset)}
 

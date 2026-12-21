@@ -490,6 +490,10 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
             pass
         background.invalidate_now()
 
+    try:
+        on_xtx = swap_config.xtx_model_ids()
+    except Exception:
+        on_xtx = set()
     models = []
     for r in records:
         tr = r.test_results or {}
@@ -548,6 +552,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
                 latest and installed_lm and latest.isoformat() > installed_lm
             ),
             "loaded": r.model_id in loaded,
+            "device": "dgpu" if r.model_id in on_xtx else "igpu",
             "speed": speed,
             "speed_runs": speed_runs[-6:][::-1],
             "current_backend_id": current_backend_id,

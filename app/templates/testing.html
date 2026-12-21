@@ -643,7 +643,7 @@ function memSlots(url) {
           {% if is_small %}class="small-model"{% endif %}
           x-data="{ editOpen: false, confirmRemove: false, delOpen: false, detailOpen: false, repoInput: '{{ m.repo_id or '' }}' }">
         <td class="px-2 sm:px-3 py-1.5">
-          <div class="font-mono text-[11px] sm:text-xs {% if m.loaded %}text-emerald-300{% endif %} whitespace-nowrap" title="{{ m.model_id }}">{{ m.model_id }}</div>
+          <div class="font-mono text-[11px] sm:text-xs {% if m.loaded %}text-emerald-300{% endif %} whitespace-nowrap" title="{{ m.model_id }}">{{ m.model_id }}{% if m.device == 'dgpu' %} <span class="text-[8px] px-1 py-0.5 rounded bg-orange-900/60 text-orange-300 align-middle" title="served by the discrete-card llama-swap">dGPU</span>{% endif %}</div>
           {% if m.mmproj or m.tags or m.repo_id %}
           <div class="flex flex-wrap gap-0.5 mt-0.5">
             {% if m.mmproj %}<span class="text-[8px] px-1 py-0.5 rounded bg-fuchsia-900/60 text-fuchsia-300">vision</span>{% endif %}

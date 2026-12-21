@@ -13,15 +13,42 @@ from . import SwapctlError
 from .config import settings
 
 
-def restart_swap() -> None:
+def _on_xtx(model_id: str | None, config_path: Path | None = None) -> bool:
+    """Whether the discrete-card instance is meant: named by the config file
+    that was edited (still right after a model was removed from it), else by
+    the model it declares."""
+    from . import swap_config
+    try:
+        if config_path is not None:
+            return config_path == swap_config.xtx_path()
+        return bool(model_id) and model_id in swap_config.xtx_model_ids()
+    except Exception:
+        return False
+
+
+def endpoint_for(model_id: str | None = None, config_path: Path | None = None) -> str:
+    """The llama-swap that serves this model: the discrete-card instance for its
+    models, the main one for everything else."""
+    ep = settings.swap_xtx_endpoint if _on_xtx(model_id, config_path) else settings.swap_endpoint
+    return ep.rstrip("/")
+
+
+def service_for(model_id: str | None = None, config_path: Path | None = None) -> str:
+    return settings.swap_xtx_service if _on_xtx(model_id, config_path) else settings.swap_service
+
+
+def restart_swap(model_id: str | None = None, config_path: Path | None = None) -> None:
     """Apply a config change: wait for llama-swap's own reload when it runs with
-    -watch-config, otherwise restart the systemd service. Raises on failure."""
+    -watch-config, otherwise restart the systemd service. Raises on failure.
+
+    With a model_id or the edited config_path, the instance concerned: a
+    change to a discrete-card model must not restart the iGPU fleet."""
     if settings.swap_watch_config:
-        _wait_for_reload()
+        _wait_for_reload(endpoint=endpoint_for(model_id, config_path))
         return
     try:
         subprocess.run(
-            ["systemctl", "restart", settings.swap_service],
+            ["systemctl", "restart", service_for(model_id, config_path)],
             check=True,
             timeout=30,
             capture_output=True,
@@ -36,15 +63,16 @@ def restart_swap() -> None:
 
 
 
-def _wait_for_reload(timeout: float = 20.0) -> None:
+def _wait_for_reload(timeout: float = 20.0, endpoint: str | None = None) -> None:
     """Give llama-swap time to notice the rewritten config, then require it to answer."""
     import time
 
+    base = (endpoint or settings.swap_endpoint).rstrip("/")
     time.sleep(2.0)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            if httpx.get(f"{settings.swap_endpoint}/v1/models", timeout=3.0).status_code == 200:
+            if httpx.get(f"{base}/v1/models", timeout=3.0).status_code == 200:
                 return
         except httpx.HTTPError:
             pass
@@ -52,11 +80,11 @@ def _wait_for_reload(timeout: float = 20.0) -> None:
     raise SwapctlError("llama-swap did not answer after a config reload")
 
 
-def is_swap_active() -> bool:
+def is_swap_active(model_id: str | None = None) -> bool:
     """Return True iff `systemctl is-active` reports active."""
     try:
         result = subprocess.run(
-            ["systemctl", "is-active", settings.swap_service],
+            ["systemctl", "is-active", service_for(model_id)],
             check=False,
             timeout=10,
             capture_output=True,
@@ -67,15 +95,16 @@ def is_swap_active() -> bool:
     return result.stdout.strip() == "active"
 
 
-def wait_swap_healthy(timeout_s: float = 15.0, interval_s: float = 0.5) -> bool:
+def wait_swap_healthy(timeout_s: float = 15.0, interval_s: float = 0.5,
+                      model_id: str | None = None) -> bool:
     """Poll is_swap_active until True or timeout. Also checks /v1/models reachable."""
     import time
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        if is_swap_active():
+        if is_swap_active(model_id):
             try:
                 resp = httpx.get(
-                    settings.swap_endpoint.rstrip("/") + "/v1/models",
+                    endpoint_for(model_id) + "/v1/models",
                     timeout=2.0,
                 )
                 if resp.status_code == 200:
@@ -387,11 +416,20 @@ def swap_configured_models() -> list[str]:
     return out
 
 
-def swap_running_models() -> list[str]:
-    """Models currently in-memory (state=ready) per llama-swap /running endpoint."""
-    url = settings.swap_endpoint.rstrip("/") + "/running"
+def swap_endpoints() -> list[str]:
+    """Every llama-swap instance: the main one, then the discrete-card one if
+    it has a config. /running of the main one does not list a peer's models."""
+    from . import swap_config
+    eps = [settings.swap_endpoint.rstrip("/")]
+    if swap_config.xtx_path() is not None:
+        eps.append(settings.swap_xtx_endpoint.rstrip("/"))
+    return eps
+
+
+def running_entries(base: str, timeout: float = 3.0) -> list[dict]:
+    """The ready entries of one instance's /running ({model, cmd, proxy, ...})."""
     try:
-        resp = httpx.get(url, timeout=3.0)
+        resp = httpx.get(base.rstrip("/") + "/running", timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
     except (httpx.HTTPError, ValueError):
@@ -399,14 +437,16 @@ def swap_running_models() -> list[str]:
     items = data.get("running") if isinstance(data, dict) else None
     if not isinstance(items, list):
         return []
+    return [i for i in items if isinstance(i, dict) and isinstance(i.get("model"), str)
+            and i.get("state") in (None, "ready")]
+
+
+def swap_running_models() -> list[str]:
+    """Models currently in-memory (state=ready) per llama-swap /running, over
+    every instance."""
     out: list[str] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        mid = item.get("model")
-        state = item.get("state")
-        if isinstance(mid, str) and (state in (None, "ready")):
-            out.append(mid)
+    for base in swap_endpoints():
+        out += [i["model"] for i in running_entries(base) if i["model"] not in out]
     return out
 
 
@@ -520,6 +560,9 @@ __all__ = [
     "dgpu_status",
     "swap_configured_models",
     "swap_running_models",
+    "swap_endpoints",
+    "running_entries",
+    "endpoint_for",
     "swap_loaded_models",
     "dir_size_bytes",
     "npu_status",
