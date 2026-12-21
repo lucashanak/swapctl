@@ -1,0 +1,7 @@
+[Unit]
+Description=Re-apply saved eGPU settings (dgpuctl) after a discrete AMD card attaches
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 5
+ExecStart=/usr/local/bin/dgpuctl apply
