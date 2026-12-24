@@ -92,6 +92,17 @@ def test_device_usage_charges_dgpu_gtt_to_host():
     assert host == 64 * 1024 ** 2
 
 
+def test_ram_pinned_for_the_dgpu_is_not_igpu_memory():
+    """xtx on the real box: one pinned 3.2 GiB block is listed as shared GTT under both cards."""
+    ig = f"drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-pdev:\t{IGPU}\ndrm-total-gtt:\t3353132 KiB\ndrm-shared-gtt:\t3351072 KiB\ndrm-total-vram:\t32 KiB\n"
+    dg = f"drm-driver:\tamdgpu\ndrm-client-id:\t2\ndrm-pdev:\t{DGPU}\ndrm-total-gtt:\t3359296 KiB\ndrm-shared-gtt:\t3351040 KiB\ndrm-total-vram:\t24697912 KiB\n"
+    cards = [{"pci": IGPU, "integrated": True}, {"pci": DGPU, "integrated": False}]
+    both = memslots.parse_fdinfo_devices([ig, dg])
+    assert memslots.dgpu_pinned_seen_by_igpu(both, cards) == 3351040 * 1024
+    # an iGPU-only server that shares memory with nobody's dGPU keeps its whole share
+    assert memslots.dgpu_pinned_seen_by_igpu(memslots.parse_fdinfo_devices([ig]), cards) == 0
+
+
 def test_parse_metrics():
     assert memslots.parse_metrics(METRICS_GUFO) == {
         "running": 1.0, "queued": 2.0, "kv_ratio": 0.25, "decoded_total": 6254.0}
@@ -104,6 +115,20 @@ def test_kind():
     assert memslots._kind("flm serve x --port 1") == "npu"
     assert memslots._kind("/opt/gufo/bin/gufo serve") == "slots"
     assert memslots._kind("python whisper.py") == "other"
+    assert memslots._kind("env SWAPCTL_DEVICE=dgpu /usr/local/bin/xtx-ram-gate 16 /opt/xtx/step11/serve.sh -np 4") == "slots"
+    # the gate alone does not make a model an xtx engine
+    assert memslots._kind("env SWAPCTL_DEVICE=dgpu /usr/local/bin/xtx-ram-gate 12 /usr/local/bin/citri") == "other"
+
+
+def test_parse_slots_xtx_engine():
+    """xtx has no /metrics and no next_token: phase, used context and queue come from /slots."""
+    a, b = memslots.parse_slots([
+        {"id": 0, "n_ctx": 262144, "state": "decoding", "is_processing": True, "n_ctx_used": 1200, "tg_tps": 80.0, "n_queued": 2},
+        {"id": 1, "n_ctx": 262144, "state": "idle", "is_processing": False, "n_ctx_used": 0, "tg_tps": 0.0, "n_queued": 0}])
+    assert (a["busy"], a["phase"], a["used"], a["queued"], a["decoded"]) == (True, "decoding", 1200, 2, None)
+    assert (b["busy"], b["phase"], b["used"]) == (False, "idle", 0)
+    # llama-server style: a numeric state is not a phase
+    assert memslots.parse_slots([{"id": 0, "state": 1, "is_processing": True}])[0]["phase"] is None
 
 
 def test_process_memory_rss_fallback(tmp_path, monkeypatch):

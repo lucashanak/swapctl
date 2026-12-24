@@ -23,7 +23,7 @@ from .config import settings
 UPSTREAM_TIMEOUT_S = 1.0
 _MIB = 1024 * 1024
 _UNITS = {"": 1, "b": 1, "kib": 1024, "mib": _MIB, "gib": 1024 ** 3}
-_FDINFO_RE = re.compile(r"^drm-(total|memory)-(gtt|vram):\s*(\d+)\s*([A-Za-z]*)\s*$")
+_FDINFO_RE = re.compile(r"^drm-(total|memory|shared)-(gtt|vram):\s*(\d+)\s*([A-Za-z]*)\s*$")
 
 
 def parse_fdinfo_devices(texts: list[str]) -> dict[str, dict[str, int]]:
@@ -49,14 +49,19 @@ def parse_fdinfo_devices(texts: list[str]) -> dict[str, dict[str, int]]:
         if not vals:
             continue
         pools = {pool: vals.get(("total", pool), vals.get(("memory", pool), 0)) for pool in ("gtt", "vram")}
+        size = sum(pools.values())
+        if vals.get(("shared", "gtt")):
+            pools["shared_gtt"] = vals[("shared", "gtt")]
         prev = clients.get(client)
-        if prev is None or sum(pools.values()) > sum(prev[1].values()):
+        if prev is None or size > prev[1]["vram"] + prev[1]["gtt"]:
             clients[client] = (pdev, pools)
     out: dict[str, dict[str, int]] = {}
     for pdev, pools in clients.values():
         dev = out.setdefault(pdev, {"vram": 0, "gtt": 0})
         dev["vram"] += pools["vram"]
         dev["gtt"] += pools["gtt"]
+        if "shared_gtt" in pools:
+            dev["shared_gtt"] = dev.get("shared_gtt", 0) + pools["shared_gtt"]
     return out
 
 
@@ -117,6 +122,10 @@ def parse_slots(data: object) -> list[dict]:
             "decoded": nt.get("n_decoded"),
             "remain": nt.get("n_remain"),
             "speculative": s.get("speculative"),
+            # the xtx engine has no /metrics: phase, tokens in the slot, queue
+            "phase": s.get("state") if isinstance(s.get("state"), str) else None,
+            "used": s.get("n_ctx_used"),
+            "queued": s.get("n_queued"),
         })
     return out
 
@@ -196,7 +205,8 @@ def process_memory(pid: int) -> tuple[int | None, str]:
 def _kind(cmd: str) -> str:
     if "flm serve" in cmd:
         return "npu"
-    if "gufo" in cmd or "llama-server" in cmd or "crimson-server" in cmd:
+    # "/opt/xtx/" and not "xtx": every discrete-card command goes through xtx-ram-gate
+    if "gufo" in cmd or "llama-server" in cmd or "crimson-server" in cmd or "/opt/xtx/" in cmd:
         return "slots"
     return "other"
 
@@ -248,6 +258,15 @@ def device_usage(devs: dict[str, dict[str, int]], cards: list[dict]) -> tuple[di
             on_card[pdev] = on_card.get(pdev, 0) + pools["vram"]
             host += pools["gtt"]
     return on_card, host
+
+
+def dgpu_pinned_seen_by_igpu(devs: dict[str, dict[str, int]], cards: list[dict]) -> int:
+    """Bytes of host RAM a discrete-card server pinned (HIP), which the kernel lists
+    as shared GTT under BOTH cards. It is not memory the iGPU works with."""
+    integrated = {c["pci"]: c["integrated"] for c in cards}
+    ig = sum(p.get("shared_gtt", 0) for d, p in devs.items() if integrated.get(d, True))
+    dg = sum(p.get("shared_gtt", 0) for d, p in devs.items() if not integrated.get(d, True))
+    return min(ig, dg)
 
 
 def aggregate(total_mb: int | None, used_mb: int | None, models: list[dict]) -> dict:
@@ -335,6 +354,8 @@ async def collect() -> dict:
             "kind": _kind(r.get("cmd") or ""),
             "devices": {k: v // _MIB for k, v in on_card.items()},
             "host_pinned_mb": host // _MIB,
+            # part of the iGPU share that is only RAM pinned for the discrete card
+            "dgpu_ram_mb": dgpu_pinned_seen_by_igpu(devs, cards) // _MIB,
             "rss_mb": (rss or 0) // _MIB,
             # back-compat: the iGPU share, or RSS when the process has no GPU memory
             "mem_mb": (on_card.get(igpu_pci, 0) if devs else (rss or 0)) // _MIB,

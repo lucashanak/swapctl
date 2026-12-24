@@ -224,9 +224,11 @@
       <span class="inline-block w-2 h-2 rounded-sm" :class="color(m.model_id)"></span>
       <span class="font-mono text-xs w-56 truncate" :title="m.model_id" x-text="m.model_id"></span>
       <template x-for="(mb, pci) in m.devices" :key="pci">
-        <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 font-mono" :class="isDgpu(pci) ? 'text-fuchsia-300' : 'text-sky-300'"
-              :title="gpuName(pci) + ' ' + pci" x-text="(isDgpu(pci) ? 'dGPU ' : 'iGPU ') + gib(mb)"></span>
+        <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 font-mono" x-show="ownMb(m, mb, pci) >= 64" :class="isDgpu(pci) ? 'text-fuchsia-300' : 'text-sky-300'"
+              :title="gpuName(pci) + ' ' + pci" x-text="(isDgpu(pci) ? 'dGPU ' : 'iGPU ') + gib(ownMb(m, mb, pci))"></span>
       </template>
+      <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 font-mono text-slate-300" x-show="m.dgpu_ram_mb >= 64"
+            title="host RAM pinned for the discrete card (e.g. the cold K/V tier); the iGPU does not work with it, but it shares the same RAM" x-text="'RAM for dGPU ' + gib(m.dgpu_ram_mb || 0)"></span>
       <span class="text-[10px] text-slate-500" x-show="m.rss_mb" :title="'resident host memory of the server process (mmapped tables included)' + (m.host_pinned_mb ? '; pinned for the dGPU ' + gib(m.host_pinned_mb) : '')" x-text="'RAM ' + gib(m.rss_mb)"></span>
       <template x-if="rate(m.model_id, 'decode') != null">
         <span class="text-[10px] font-mono text-emerald-300" title="decode tokens/s over the last poll (all streams)" x-text="rate(m.model_id, 'decode') + ' t/s'"></span>
@@ -294,6 +296,14 @@ function memSlots(url) {
             const p = this.prev.slots[k];
             if (s.busy && p && p.busy && s.decoded != null && p.decoded != null && s.decoded >= p.decoded)
               slotRates[k] = Math.round((s.decoded - p.decoded) / dt);
+            else if (s.phase === 'decoding' && p && p.phase === 'decoding' && s.used != null && p.used != null && s.used >= p.used)
+              slotRates[k] = Math.round((s.used - p.used) / dt);
+          }
+          // no /metrics: the model's rate is the sum of its streams
+          for (const m of j.models || []) {
+            if (m.metrics && m.metrics.decoded_total != null) continue;
+            const v = (m.slots || []).map(s => slotRates[m.model_id + '#' + s.id]).filter(x => x != null);
+            if (v.length) rates[m.model_id].decode = v.reduce((a, b) => a + b, 0);
           }
           this.rates = rates; this.slotRates = slotRates;
         }
@@ -305,6 +315,7 @@ function memSlots(url) {
       const met = m.metrics || {};
       if (met.queued != null) return met.queued;
       if (met.pending != null) return Math.max(0, met.pending - (m.slots || []).filter(s => s.busy).length);
+      if ((m.slots || []).length && m.slots[0].queued != null) return m.slots[0].queued;
       return 0;
     },
     color(id) {
@@ -313,6 +324,8 @@ function memSlots(url) {
       return this.colors[(i < 0 ? 0 : i) % this.colors.length];
     },
     isDgpu(pci) { return !!(this.d.gpus || []).find(g => g.pci === pci && !g.integrated); },
+    // the iGPU share without RAM that is only pinned for the discrete card
+    ownMb(m, mb, pci) { return isNaN(m.dgpu_ram_mb) || this.isDgpu(pci) ? mb : Math.max(0, mb - m.dgpu_ram_mb); },
     gpuName(pci) { const g = (this.d.gpus || []).find(g => g.pci === pci); return g ? g.name : pci; },
     pct(mb, total) { return total ? Math.min(100, mb / total * 100) : 0; },
     gib(mb) { return (mb / 1024).toFixed(1) + ' GiB'; },
@@ -322,12 +335,14 @@ function memSlots(url) {
       if (r) return '#' + s.id + ' ' + r + ' t/s';
       if (s.prompt && s.processed != null && s.processed < s.prompt)
         return '#' + s.id + ' pp ' + Math.round(s.processed / s.prompt * 100) + '%';
+      if (s.phase === 'prefilling' || s.phase === 'recomputing') return '#' + s.id + ' pp';
       return '#' + s.id + ' …';
     },
     slotTip(s) {
-      return 'slot ' + s.id + (s.busy ? ' busy' : ' idle') + '\nprompt ' + (s.prompt ?? '-') +
-        ' tok, cached ' + (s.cached ?? '-') + ', decoded ' + (s.decoded ?? '-') +
-        (s.remain != null && s.remain >= 0 ? ', remaining ' + s.remain : '') + '\nctx ' + (s.n_ctx ?? '-');
+      return 'slot ' + s.id + (s.busy ? ' busy' : ' idle') + (s.prompt == null ? '' : '\nprompt ' + s.prompt +
+        ' tok, cached ' + (s.cached ?? '-') + ', decoded ' + (s.decoded ?? '-')) +
+        (s.remain != null && s.remain >= 0 ? ', remaining ' + s.remain : '') + '\nctx ' + (s.used != null ? s.used + ' of ' : '') + (s.n_ctx ?? '-') +
+        (s.phase ? '\n' + s.phase : '');
     },
   };
 }
