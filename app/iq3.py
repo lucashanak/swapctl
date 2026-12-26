@@ -58,6 +58,47 @@ def load_items(suite: Path) -> list[dict]:
     return sorted(items, key=lambda r: hashlib.sha256(r["id"].encode()).hexdigest())
 
 
+CATEGORIES = ["reasoning", "code", "repair", "longctx", "format", "czech"]
+# What each question family asks for; the questions themselves are not public.
+FAMILIES = {
+    "a3": "state tracking", "a4": "changed rules", "a5": "counting and number maths", "a6": "conclusions from incomplete facts",
+    "a9": "long text, tracing a chain", "b4": "code, transforming records", "b5": "repair, several local bugs", "b6": "repair, rule broken across functions",
+    "c1": "Czech noun phrases", "c2": "Czech numerals", "c4": "Czech sentence rewriting", "c8": "tables and quoting", "c10": "rule sequences",
+}
+
+
+def current(test_results: dict | None) -> dict:
+    """The IQ result shown everywhere: IQ v3 where its questions are installed, else the older test."""
+    return (test_results or {}).get("iq3" if available() else "intelligence") or {}
+
+
+def categories() -> list[str]:
+    return CATEGORIES if available() else ["math", "reasoning", "code", "coding", "knowledge", "czech", "instruction",
+                                           "summarization", "structured", "sysadmin"]
+
+
+def details(run_id: str, suite: Path | None = None) -> list[dict]:
+    """Per question family: passed, total and average tokens. Neither questions nor answers leave the suite folder."""
+    runs = (suite or SUITE) / "runs"
+    try:
+        replies = _rows(runs / f"{run_id}.jsonl")
+        verdicts = json.loads((runs / f"{run_id}.verdicts.json").read_text())
+    except (OSError, ValueError):
+        return []
+    out: dict[str, dict] = {}
+    for r in replies:
+        g = out.setdefault(r["family"], {"name": FAMILIES.get(r["family"], r["family"]), "category": r["category"],
+                                         "passed": 0, "total": 0, "unfinished": 0, "tokens": 0})
+        o = verdicts.get(r["id"], {}).get("outcome")
+        g["total"] += 1
+        g["passed"] += o == "pass"
+        g["unfinished"] += o == "unfinished"
+        g["tokens"] += r["completion_tokens"] or 0
+    for g in out.values():
+        g["tokens"] = round(g["tokens"] / g["total"])
+    return sorted(out.values(), key=lambda g: (g["passed"] / g["total"], g["name"]))
+
+
 # ---- asking
 
 class Stopped(Exception):
@@ -258,10 +299,13 @@ def summarize(replies: list[dict], verdicts: dict[str, dict]) -> dict:
     k, n = sum(ok.values()), len(ok)
     lo, hi = wilson(k, n)
     tokens = [r["completion_tokens"] or 0 for r in replies]
+    tps = [t for r in replies if (t := (r.get("timings") or {}).get("predicted_per_second"))]
     return {"score": round(100 * k / n, 1), "passed": k, "total": n, "lo": lo, "hi": hi,
             "categories": group("category"), "rungs": group("rung"),
             "unfinished": sum(v["outcome"] == "unfinished" for v in verdicts.values()),
-            "avg_tokens": round(statistics.mean(tokens)), "outcomes": {i: int(v) for i, v in sorted(ok.items())}}
+            "avg_tokens": round(statistics.mean(tokens)), "decode_samples": len(tps),
+            "decode_tps": round(statistics.median(tps), 1) if tps else None,
+            "outcomes": {i: int(v) for i, v in sorted(ok.items())}}
 
 
 def mcnemar(a: dict[str, int], b: dict[str, int]) -> tuple[int, int, float]:

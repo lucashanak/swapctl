@@ -1,5 +1,5 @@
 {% if runs %}
-{% set iq_runs = runs | selectattr('test_type', 'equalto', 'intelligence') | list %}
+{% set iq_runs = runs | selectattr('test_type', 'equalto', 'iq3') | list %}
 {% if iq_runs %}
 {% set scores = iq_runs | map(attribute='score') | select | list %}
 {% if scores %}
@@ -28,7 +28,7 @@
       <tr class="border-b border-slate-800">
         <td class="px-2 py-1 text-slate-300 whitespace-nowrap">{{ r.ts[:19].replace('T',' ') }}</td>
         <td class="px-2 py-1 text-slate-400">
-          {% if r.test_type == 'intelligence' %}IQ{% elif r.test_type == 'iq3' %}IQ v3{% elif r.test_type == 'speed' %}{{ r.backend or 'spd' }}{% else %}{{ r.test_type }}{% endif %}
+          {% if r.test_type == 'iq3' %}IQ{% elif r.test_type == 'intelligence' %}old IQ{% elif r.test_type == 'speed' %}{{ r.backend or 'spd' }}{% else %}{{ r.test_type }}{% endif %}
         </td>
         <td class="px-2 py-1 text-right font-mono text-emerald-300">
           {% if r.test_type in ('intelligence', 'iq3') %}{{ r.score }}%{% elif r.tg_speed %}{{ r.tg_speed }} t/s{% endif %}

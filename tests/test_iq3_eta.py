@@ -135,3 +135,20 @@ def test_eta_follows_a_slower_run_than_expected():
         now[0] += 5
         e.end(i)
     assert 360 < e.snapshot()["eta_sec"] <= 450
+
+
+def test_old_scores_never_stand_in_for_the_new_iq(tmp_path, monkeypatch):
+    tr = {"intelligence": {"score": 97.3}}
+    monkeypatch.setattr(iq3, "SUITE", tmp_path / "s")
+    assert iq3.current(tr)["score"] == 97.3 and "math" in iq3.categories()
+    make_suite(tmp_path / "s")
+    assert iq3.current(tr) == {} and iq3.current({**tr, "iq3": {"score": 60}})["score"] == 60
+
+
+def test_details_give_counts_only(tmp_path, server):
+    suite = make_suite(tmp_path / "s")
+    server["reply"] = lambda p: (200, "no" if ".b1." in p else "ok", "stop")
+    iq3.run(server["url"], "m", "r9", 2, suite=suite)
+    rows = iq3.details("r9", suite)
+    assert [(r["name"], r["passed"], r["total"]) for r in rows] == [("b1", 0, 4), ("Czech noun phrases", 4, 4), ("a1", 4, 4)]
+    assert set(rows[0]) == {"name", "category", "passed", "total", "unfinished", "tokens"}

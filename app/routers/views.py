@@ -471,7 +471,7 @@ def installed(request: Request, refresh: int = 0):
 
 @router.get("/testing", response_class=HTMLResponse)
 def testing(request: Request, refresh: int = 0) -> HTMLResponse:
-    from .. import background, hf_client, registry, speedtest, swap_config, system, tester
+    from .. import background, hf_client, iq3, registry, speedtest, swap_config, system, tester
     from .api import _list_draft_candidates
 
     snap = background.get_snapshot()
@@ -497,7 +497,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
     models = []
     for r in records:
         tr = r.test_results or {}
-        iq = tr.get("intelligence")
+        iq = iq3.current(tr)
         iq_dur = iq_duration(iq) if iq else None
         latest = latest_map.get(r.repo_id) if r.repo_id else None
         installed_lm = r.hf_last_modified
@@ -508,17 +508,18 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         best_speed = ((speed or {}).get("headline") or {}).get("c1_decode") or 0.0
 
         # A model without a speed run still has the IQ run's median decode over
-        # all ~149 questions: a ranking that shows intelligence without speed
+        # all its questions: a ranking that shows intelligence without speed
         # cannot be acted on, because every choice here trades one for the other.
-        iq_res = (r.test_results or {}).get("intelligence") or {}
-        iq_tps = iq_res.get("decode_tps") or 0
+        # Until its first run of the current test, the older one still tells the speed.
+        speed_src = iq if iq.get("decode_tps") else (tr.get("intelligence") or {})
+        iq_tps = speed_src.get("decode_tps") or 0
         speed_from_iq = not best_speed and bool(iq_tps)
         if speed_from_iq:
             best_speed = iq_tps
         # Work per second of suite wall clock: comparable across every model,
         # whether or not the server batches the suite's concurrent questions.
-        suite_tps = tester.suite_throughput(iq_res)
-        speed_batched = speed_from_iq and tester.batched_speed(iq_res)
+        suite_tps = tester.suite_throughput(iq)
+        speed_batched = speed_from_iq and tester.batched_speed(speed_src)
 
         models.append({
             "model_id": r.model_id,
@@ -558,12 +559,13 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
             "current_backend_id": current_backend_id,
             "best_speed": best_speed,
             "speed_from_iq": speed_from_iq,
+            "speed_iq_samples": speed_src.get("decode_samples"),
             "speed_batched": speed_batched,
             "suite_tps": suite_tps,
-            "intelligence": iq,
+            "intelligence": iq or None,
+            "old_iq": tr.get("intelligence") if iq3.available() else None,
             "iq_duration": iq_dur,
             "agentic": tr.get("agentic"),
-            "iq3": tr.get("iq3"),
         })
 
     snap_vram = snap.get("vram") or {}
@@ -588,11 +590,14 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
     models.sort(key=lambda m: m["model_id"])
     jobs = tester.list_jobs()
     jobs.sort(key=lambda j: j.get("queued_at", ""), reverse=True)
-    iq_categories = ["math", "reasoning", "code", "coding", "knowledge",
-                      "czech", "instruction", "summarization", "structured", "sysadmin"]
+    iq_categories = iq3.categories()
     draft_candidates = _list_draft_candidates()
-    from .. import iq3
-    iq3_board = iq3.board({m["model_id"]: m["iq3"] for m in models if m.get("iq3")})
+    by_id = {m["model_id"]: m for m in models}
+    iq3_board = []
+    if iq3.available():
+        iq3_board = [{**row, "effectivity": by_id[row["model_id"]].get("effectivity"),
+                      "agentic": by_id[row["model_id"]].get("agentic") or {}}
+                     for row in iq3.board({i: m["intelligence"] for i, m in by_id.items() if m["intelligence"]})]
 
     from .. import npu as npu_mod
     npu_installed = []

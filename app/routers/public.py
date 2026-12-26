@@ -25,6 +25,7 @@ _CATS = [
     ("instruction", "instr"), ("structured", "struk"),
     ("summarization", "souhrn"), ("sysadmin", "sys"),
     ("longctx", "dlouhý"), ("longctx_agg", "dl.agg"), ("exec", "exec"),
+    ("repair", "opravy"), ("format", "formát"),
 ]
 
 _STYLE = """
@@ -88,7 +89,7 @@ _STYLE = """
 
 
 def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
-    from .. import registry, speedtest
+    from .. import iq3, registry, speedtest
 
     records = registry.list_all()
     rows: list[dict] = []
@@ -96,7 +97,7 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
 
     for r in records:
         tr = r.test_results or {}
-        iq = tr.get("intelligence") or {}
+        iq = iq3.current(tr)
         ag = tr.get("agentic") or {}
         if not iq.get("score") and not ag.get("score"):
             continue
@@ -118,7 +119,7 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
             "gb": (r.size_bytes or 0) / 1073741824,
             "ctx": r.ctx_size or None,
             "iq": iq.get("score"),
-            "iqw": iq.get("weighted_score"),
+            "range": (iq["lo"], iq["hi"]) if iq.get("lo") is not None else None,
             "passed": iq.get("passed"),
             "total": iq.get("total"),
             "iq_dur": iq_duration(iq),
@@ -149,7 +150,7 @@ def _main_table(rows: list[dict]) -> str:
     best_ag = max((r["ag"] or 0) for r in rows) if rows else 0
     best_gen = max((r["gen"] or 0) for r in rows) if rows else 0
     head = ("<tr><th class='l'>Model</th><th class='l'>kvant</th><th>velikost</th><th>ctx</th>"
-            "<th>IQ</th><th>váž.</th><th>prošlo</th><th>čas</th>"
+            "<th>IQ</th><th>rozmezí</th><th>prošlo</th><th>čas</th>"
             "<th>agentic</th><th>solve</th><th>kroků</th><th>nástrojů</th>"
             "<th>t/s</th><th>pp t/s</th><th>VRAM</th><th class='l'>backend</th></tr>")
     body = []
@@ -163,7 +164,7 @@ def _main_table(rows: list[dict]) -> str:
             f"<td>{_n(r['gb'], '{:.0f} GB')}</td>"
             f"<td class='dim'>{_n(r['ctx'] / 1024 if r['ctx'] else None, '{:.0f}k')}</td>"
             f"<td class='{iq_cls}'>{_n(r['iq'], '{:.1f}')}</td>"
-            f"<td class='dim'>{_n(r['iqw'], '{:.1f}')}</td>"
+            f"<td class='dim'>{'{:.0f}–{:.0f}'.format(*r['range']) if r['range'] else '—'}</td>"
             f"<td class='dim'>{r['passed']}/{r['total']}</td>"
             f"<td class='dim'>{_n(r['iq_dur'] / 60 if r['iq_dur'] else None, '{:.0f} min')}</td>"
             f"<td class='{ag_cls}'>{_n(r['ag'], '{:.1f}')}</td>"
@@ -209,9 +210,9 @@ def public_models() -> HTMLResponse:
         f"<div class='head'><span>Výsledky testů modelů · <b>{len(rows)}</b> změřených z {total}</span>"
         f"<span>swapctl · {ts}</span></div>"
         + _main_table(rows)
-        + ("<h2>Inteligenční test po kategoriích</h2>" + _cat_table(rows, cats) if cats else "")
+        + ("<h2>IQ test po kategoriích</h2>" + _cat_table(rows, cats) if cats else "")
         + "<p class='note'>Skóre je poslední výsledek na model, ne průměr přes historii. "
-          "<b>váž.</b> je skóre po váhách kategorií, <b>solve</b> podíl vyřešených epizod agentického testu, "
+          "<b>rozmezí</b> je 95% interval skóre, <b>solve</b> podíl vyřešených epizod agentického testu, "
           "<b>t/s</b> generování a <b>pp t/s</b> zpracování promptu, obojí nejlepší naměřené.</p>"
     )
     return HTMLResponse(page, headers={"Cache-Control": "public, max-age=60"})

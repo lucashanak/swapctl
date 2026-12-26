@@ -61,8 +61,15 @@ Browse Hugging Face, download GGUF files, auto-register in llama-swap config, ru
 removal and updates, view VRAM estimates.
 
 ### IQ benchmark
-Automated LLM intelligence testing with configurable categories (math, reasoning,
-code, Czech, …). Thinking mode is auto-detected per model (no manual flag needed).
+The IQ test (`test_type=iq3`) asks 117 generated questions in six categories, grades
+them with a program and compares models question by question. Its questions, keys and
+graders are not part of this repository: they are read from
+`/var/lib/swapctl/suites/iq3` (`SWAPCTL_IQ3_DIR`), and grading needs `bubblewrap`.
+Without them swapctl falls back to the older test below.
+
+The older test (`test_type=intelligence`) ships with swapctl and stays available for
+byte-identity checks between builds (button **IQ=**). It has configurable categories
+(math, reasoning, code, Czech, …). Thinking mode is auto-detected per model (no manual flag needed).
 Results include per-question token counts and total duration for effectivity ranking
 (IQ × 0.7 + speed × 0.3).
 

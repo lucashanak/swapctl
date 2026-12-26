@@ -42,7 +42,7 @@
 
       <form hx-post="{{ root_path }}/api/judge-model" hx-swap="none" class="mt-4">
         <label class="flex flex-col gap-1">
-          <span class="text-sm">IQ test judge model</span>
+          <span class="text-sm">Judge of the old IQ test (the current one needs no judge)</span>
           <select name="model_id" onchange="this.form.requestSubmit()"
                   class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-sm">
             {% for m in all_models %}

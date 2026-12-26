@@ -1,0 +1,39 @@
+<div class="space-y-4">
+  <div class="flex items-center justify-between">
+    <div>
+      <h3 class="font-semibold text-lg">{{ model_id }}</h3>
+      <p class="text-xs text-slate-400 mt-0.5">Tested {{ (iq.tested_at or '—')[:10] }} · {{ iq.duration // 60 }}m {{ iq.duration % 60 }}s · {{ iq.avg_tokens }} tokens per answer</p>
+    </div>
+    <div class="text-right">
+      <div class="text-2xl font-mono text-slate-100">{{ iq.score }}%</div>
+      <div class="text-xs text-slate-400" title="95 % interval of the score">{{ iq.passed }}/{{ iq.total }} · {{ iq.lo | round | int }}–{{ iq.hi | round | int }}</div>
+    </div>
+  </div>
+  <div class="flex gap-3">
+    {% for r, v in iq.rungs.items() %}
+    <div class="flex-1 text-center px-2 py-1.5 rounded bg-slate-900 border border-slate-700">
+      <div class="text-[10px] uppercase tracking-wide text-slate-400">Difficulty {{ r }}</div>
+      <div class="text-sm font-mono text-slate-200">{{ v.score }}%</div>
+      <div class="text-[10px] text-slate-500">{{ v.passed }}/{{ v.total }}</div>
+    </div>
+    {% endfor %}
+  </div>
+  {% if families %}
+  <table class="w-full text-xs">
+    <thead class="text-left text-slate-400 text-[10px] uppercase"><tr>
+      <th class="py-1">Kind of question, weakest first</th><th class="py-1 text-center">Passed</th>
+      <th class="py-1 text-center" title="Answers cut off at 16,384 tokens">Cut off</th><th class="py-1 text-right">Tokens</th>
+    </tr></thead>
+    <tbody class="divide-y divide-slate-700/50">
+      {% for f in families %}
+      <tr>
+        <td class="py-1 text-slate-300">{{ f.name }}</td>
+        <td class="py-1 text-center font-mono {{ 'text-emerald-400' if f.passed == f.total else ('text-rose-400' if f.passed * 2 < f.total else 'text-amber-400') }}">{{ f.passed }}/{{ f.total }}</td>
+        <td class="py-1 text-center font-mono text-slate-400">{{ f.unfinished or '' }}</td>
+        <td class="py-1 text-right font-mono text-slate-400">{{ f.tokens }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>

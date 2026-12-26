@@ -1217,8 +1217,10 @@ def suite_throughput(iq_res: dict) -> float | None:
     model, which is what a comparison needs. None when there is nothing to
     divide.
     """
-    det = iq_res.get("details") or []
     dur = iq_duration(iq_res) or 0
+    if "outcomes" in iq_res and dur > 0:       # IQ v3 stores the average, not every answer
+        return round(iq_res["avg_tokens"] * iq_res["total"] / dur, 1)
+    det = iq_res.get("details") or []
     if not det or not dur or dur <= 0:
         return None
     tokens = sum(d.get("tokens") or 0 for d in det)

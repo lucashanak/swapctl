@@ -729,14 +729,15 @@ def switch_model_backend(
 def test_run(
     request: Request,
     model_id: str,
-    test_type: str = Form("intelligence"),
+    test_type: str = Form("iq3"),
     only_failed: bool = Form(False),
     reference_run: str = Form(""),
     stop_on_diff: bool = Form(False),
     profile: bool = Form(False),
     preset: str = Form("quick"),
 ):
-    """Queue a test. test_type: intelligence | iq3 | agentic | speed (preset quick or full)."""
+    """Queue a test. test_type: iq3 | agentic | intelligence (the older
+    IQ questions, for byte-identity checks between builds) | speed (preset quick or full)."""
     from .. import tester
 
     try:
@@ -774,7 +775,7 @@ def test_run(
 @router.post("/test/batch")
 def test_batch(
     request: Request,
-    test_type: list[str] = Form(default=["intelligence"]),
+    test_type: list[str] = Form(default=["iq3"]),
     scope: str = Form("all"),
 ):
     from .. import iq3, registry, speedtest, tester
@@ -933,22 +934,23 @@ def test_history(request: Request, model_id: str):
 
 @router.get("/test/iq/{model_id}")
 def test_iq_detail(request: Request, model_id: str):
-    from .. import registry
+    from .. import iq3, registry
 
     rec = registry.get(model_id)
     if rec is None:
         raise HTTPException(404, "model not found")
     tr = rec.test_results or {}
-    iq = tr.get("intelligence")
+    iq = iq3.current(tr)
     if not iq:
-        raise HTTPException(404, "no intelligence test results")
+        raise HTTPException(404, "no IQ test results")
     if _is_htmx(request):
         return templates.TemplateResponse(
             request,
-            "partials/iq_detail.html",
-            {"model_id": model_id, "iq": iq},
+            "partials/iq3_detail.html" if iq3.available() else "partials/iq_detail.html",
+            {"model_id": model_id, "iq": iq,
+             "families": iq3.details(iq.get("run_id") or "") if iq3.available() else []},
         )
-    return JSONResponse({"model_id": model_id, "intelligence": iq})
+    return JSONResponse({"model_id": model_id, "iq": iq, "intelligence": tr.get("intelligence")})
 
 
 @router.get("/test/speed/{model_id}")
@@ -972,10 +974,9 @@ def test_export():
     import csv
     import io
 
-    from .. import registry, speedtest
+    from .. import iq3, registry, speedtest
 
-    categories = ["math", "reasoning", "code", "coding", "knowledge",
-                  "czech", "instruction", "summarization", "structured", "sysadmin"]
+    categories = iq3.categories()
     records = registry.list_all()
 
     rows = []
@@ -985,7 +986,7 @@ def test_export():
         head = sp.get("headline") or {}
         best_speed = head.get("c1_decode") or 0
         conc_agg = head.get("conc_agg_decode") or ""
-        iq = tr.get("intelligence")
+        iq = iq3.current(tr)
         iq_score = (iq.get("score", 0) if isinstance(iq, dict) else 0) or 0
         iq_passed = iq.get("passed", "") if isinstance(iq, dict) else ""
         iq_total = iq.get("total", "") if isinstance(iq, dict) else ""
