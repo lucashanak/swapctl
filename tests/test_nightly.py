@@ -182,3 +182,68 @@ def test_agent_run_goes_on(tmp_path, agent_server):  # noqa: F811
     r = iq3.run_agent(agent_server["url"], "m", "new", 2, suite=suite, engine="e")
     assert r["total"] == 3 and r["avg_turns"] == 4.0      # 9 kept, then 1 and 2 played now
     assert [p.name for p in runs.iterdir()] == ["new.jsonl"]
+
+
+def test_quick_tests_come_before_full_ones(night, monkeypatch):
+    monkeypatch.setattr("app.iq3.quick_ids", lambda *a: {"1"})
+    s = nightly.get_settings()
+    night.recs["ig"].test_results = {"iq3": {"score": 1, "quick": True}}
+    night.recs["ig2"].test_results = {"iq3": {"score": 1}}
+    assert nightly.missing(s) == [("dg", "quick")]
+    nightly.tick(NIGHT)
+    job, = tester._jobs.values()
+    assert (job["model_id"], job["test_type"], job["quick"]) == ("dg", "iq3", True)
+    night.recs["dg"].test_results = {"iq3": {"score": 1, "quick": True}}
+    assert nightly.missing(s) == [("ig", "iq3"), ("ig2", "agent3"), ("dg", "iq3")]
+
+
+def test_full_run_adds_to_the_quick_one(tmp_path, monkeypatch):
+    suite = make_suite(tmp_path / "s")
+    ids = [r["id"] for r in iq3.load_items(suite)]
+    (suite / "quick.json").write_text(json.dumps(ids[:2]))
+    asked = []
+
+    def ask(self, model, messages, tries=3, **more):
+        if not messages.startswith("What is 17"):
+            asked.append(messages)
+        return {"choices": [{"message": {"content": "x"}, "finish_reason": "stop"}], "usage": {"completion_tokens": 1}}, "ok", ""
+    monkeypatch.setattr(iq3.Client, "ask", ask)
+    monkeypatch.setattr(iq3, "grade", lambda s, rs: {r["id"]: {"id": r["id"], "outcome": "pass"} for r in rs})
+    monkeypatch.setattr(iq3, "summarize", lambda rs, v: {"n": len({r["id"] for r in rs})})
+
+    def run(name, **k):
+        n = len(asked)
+        r = iq3.run("http://x", "m", name, 2, suite=suite, engine="w", **k)
+        return r["n"], r["quick"], len(asked) - n
+    assert run("20260101T000000Z-m-a", quick=True) == (2, True, 2)
+    assert run("20260102T000000Z-m-b", quick=True, fresh=True) == (2, True, 2)
+    assert run("20260103T000000Z-m-c") == (len(ids), False, len(ids) - 2)
+    assert (suite / "runs" / "20260102T000000Z-m-b.jsonl").exists()      # its detail page still works
+    assert run("20260104T000000Z-m-d") == (len(ids), False, len(ids))
+
+
+def test_a_quick_estimate_never_replaces_a_full_score(monkeypatch):
+    rec = SimpleNamespace(test_results={"iq3": {"score": 80}})
+    monkeypatch.setattr("app.registry.get", lambda m: rec)
+    monkeypatch.setattr("app.registry.upsert", lambda r: None)
+    monkeypatch.setattr(tester, "_append_history", lambda *a: None)
+    tester._update_registry("m", "iq3", {"score": 60, "quick": True})
+    assert rec.test_results["iq3"]["score"] == 80
+    tester._update_registry("m", "iq3", {"score": 81, "quick": False})
+    assert rec.test_results["iq3"]["score"] == 81
+
+
+def test_board_compares_estimates_with_the_best_full_score():
+    b = iq3.board({"q": {"score": 95, "quick": True, "form": "f", "outcomes": {"1": 1}},
+                   "a": {"score": 80, "form": "f", "outcomes": {"1": 1, "2": 1}}})
+    assert [(r["model_id"], r["is_best"]) for r in b] == [("q", False), ("a", True)]
+
+
+def test_iq_goes_from_the_fastest_model(night, monkeypatch):
+    monkeypatch.setattr("app.iq3.quick_ids", lambda *a: {"1"})
+    speed = {"ig": {"c1_decode": 20}, "ig2": {"c1_decode": 30, "conc_agg_decode": 90}}
+    monkeypatch.setattr("app.speedtest.latest", lambda r: {"headline": speed.get(r.model_id)})
+    assert [m for m, k in nightly.missing(nightly.get_settings()) if k == "quick"] == ["ig2", "ig", "dg"]
+    for m, d in (("ig", 300), ("ig2", 900), ("dg", 100)):
+        night.recs[m].test_results = {"iq3": {"quick": True, "duration": d, "total": 39}}
+    assert [m for m, k in nightly.missing(nightly.get_settings()) if k == "iq3"] == ["dg", "ig", "ig2"]

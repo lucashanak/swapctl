@@ -121,6 +121,7 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
             "iq": iq.get("score"),
             "range": (iq["lo"], iq["hi"]) if iq.get("lo") is not None else None,
             "passed": iq.get("passed"),
+            "quick": bool(iq.get("quick")),
             "total": iq.get("total"),
             "iq_dur": iq_duration(iq),
             "degraded": bool(iq.get("degraded")),
@@ -159,7 +160,7 @@ def _main_table(rows: list[dict]) -> str:
         ag_cls = "hi" if r["ag"] and r["ag"] >= best_ag else ("lo" if r["ag"] == 0 else "")
         gen_cls = "hi" if r["gen"] and r["gen"] >= best_gen else ""
         body.append(
-            f"<tr><td class='name'>{r['id']}</td>"
+            f"<tr><td class='name'>{r['id']}{' (rychlý test)' if r['quick'] else ''}</td>"
             f"<td class='name dim'>{r['quant']}</td>"
             f"<td>{_n(r['gb'], '{:.0f} GB')}</td>"
             f"<td class='dim'>{_n(r['ctx'] / 1024 if r['ctx'] else None, '{:.0f}k')}</td>"

@@ -633,6 +633,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         {"models": models, "jobs": jobs, "queue_len": tester.queue_length(),
          "active_tab": "models", "iq_categories": iq_categories,
          "iq3_board": iq3_board, "iq3_available": iq3.available(), "agent_available": iq3.agent_available(),
+         "iq3_quick": len(iq3.quick_ids()),
          "draft_candidates": draft_candidates,
          "npu_models": npu_installed, "npu_testing": npu_testing,
          "status": status, "power": power_state,

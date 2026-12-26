@@ -607,7 +607,7 @@ function memSlots(url) {
               <input type="checkbox" name="test_type" value="{{ 'iq3' if iq3_available else 'intelligence' }}" class="accent-violet-500" checked>
               <div>
                 <div class="text-sm text-slate-200">IQ</div>
-                <div class="text-[10px] text-slate-500">{{ 117 if iq3_available else 149 }} questions{% if agent_available %} + 36 agent tasks{% endif %}</div>
+                <div class="text-[10px] text-slate-500">{{ (iq3_quick or 117) if iq3_available else 149 }} questions</div>
               </div>
             </label>
             <label class="flex items-center gap-2 px-3 py-2 rounded bg-slate-900 border border-slate-700 cursor-pointer hover:border-slate-500 has-[:checked]:border-indigo-600 has-[:checked]:bg-indigo-900/20">
@@ -775,7 +775,7 @@ function memSlots(url) {
                     hx-swap="innerHTML"
                     @click="$dispatch('open-iq')"
                     class="cursor-pointer hover:opacity-80 min-h-[28px] min-w-[28px]">
-              <span class="font-mono" data-color="iq">{{ m.intelligence.score }}%</span>
+              <span class="font-mono" data-color="iq">{{ m.intelligence.score }}%</span>{% if m.intelligence.quick %} <span class="text-[10px] text-amber-300">quick</span>{% endif %}
               <span class="text-[10px] text-slate-500 ml-0.5 hidden sm:inline">{{ m.intelligence.passed }}/{{ m.intelligence.total }}</span>
             </button>
           {% else %}<span class="text-slate-500">—</span>{% endif %}
@@ -799,8 +799,11 @@ function memSlots(url) {
         <td class="px-1.5 sm:px-2 py-1.5 text-right">
           <div class="inline-flex flex-wrap gap-0.5">
             <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"{{ 'iq3' if iq3_available else 'intelligence' }}"}' hx-swap="none"
-                    class="px-1.5 py-1 sm:py-0.5 rounded bg-violet-900 hover:bg-violet-800 text-violet-200 min-h-[28px] sm:min-h-0" title="IQ test{% if iq3_available %}: 117 questions{% if agent_available %} and 36 agent tasks{% endif %}, graded by a program{% endif %}">IQ</button>
-            {% if agent_available and m.intelligence and not m.agentic %}
+                    class="px-1.5 py-1 sm:py-0.5 rounded bg-violet-900 hover:bg-violet-800 text-violet-200 min-h-[28px] sm:min-h-0" title="IQ test{% if iq3_available %}: {% if iq3_quick %}quick, {{ iq3_quick }} questions{% else %}117 questions{% endif %}, graded by a program{% endif %}">IQ</button>
+            {% if m.intelligence and m.intelligence.quick %}
+            <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"iq3full"}' hx-swap="none"
+                    class="px-1.5 py-1 sm:py-0.5 rounded bg-teal-900 hover:bg-teal-800 text-teal-200 min-h-[28px] sm:min-h-0" title="Answer the remaining questions{% if agent_available %} and the 36 agent tasks{% endif %}; the answers of the quick test count">Finish</button>
+            {% elif agent_available and m.intelligence and not m.agentic %}
             <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"agent3"}' hx-swap="none"
                     class="px-1.5 py-1 sm:py-0.5 rounded bg-teal-900 hover:bg-teal-800 text-teal-200 min-h-[28px] sm:min-h-0" title="Only the 36 agent tasks; the IQ score is already there">Agent</button>
             {% endif %}
@@ -1173,7 +1176,7 @@ function memSlots(url) {
           <td class="px-2 py-1.5 text-slate-300">
             {% if j.status == 'done' and j.result %}
               {% if j.test_type == 'speed' %}{{ (j.result.headline or {}).c1_decode }} t/s C1{% if (j.result.headline or {}).conc_agg_decode %} · {{ j.result.headline.conc_agg_decode }} t/s C{{ j.result.headline.conc_level }}{% endif %}{% endif %}
-              {% if j.test_type in ('intelligence', 'iq3') %}{{ j.result.score }}%{% endif %}{% if j.result.agent %} · agent {{ j.result.agent.score }}%{% endif %}
+              {% if j.test_type in ('intelligence', 'iq3') %}{{ j.result.score }}%{% if j.result.quick %} quick{% endif %}{% endif %}{% if j.result.agent %} · agent {{ j.result.agent.score }}%{% endif %}
             {% elif j.status == 'running' and j.progress %}
               <div class="flex items-center gap-2 flex-wrap">
                 <div class="w-24 h-1.5 bg-slate-700 rounded overflow-hidden">
@@ -1266,7 +1269,7 @@ function sortTestTable() {
 {% set iq3_cats = ["reasoning", "code", "repair", "longctx", "format", "czech"] %}
 <div id="iq3-board" class="mt-4 sm:mt-6 bg-slate-800 rounded-lg shadow overflow-x-auto">
   <div class="px-3 py-2 text-sm text-slate-200">IQ results
-    <span class="text-xs text-slate-400">117 questions, graded by a program. "vs best" compares the same questions: below 0.05 the difference is real, otherwise it can be chance. Tested models: {{ iq3_board | length }}.</span>
+    <span class="text-xs text-slate-400">117 questions, graded by a program; "quick" is a first estimate from {{ iq3_quick or 39 }} of them. "vs best" compares the same questions: below 0.05 the difference is real, otherwise it can be chance. Tested models: {{ iq3_board | length }}.</span>
   </div>
   <table class="w-full min-w-max text-xs">
     <thead class="text-left text-slate-400 text-[10px] uppercase bg-slate-900/50">
@@ -1288,13 +1291,13 @@ function sortTestTable() {
     <tbody class="divide-y divide-slate-700/50">
       {% for r in iq3_board %}
       <tr>
-        <td class="px-2 py-1.5 font-mono whitespace-nowrap">{{ r.model_id }}</td>
+        <td class="px-2 py-1.5 font-mono whitespace-nowrap">{{ r.model_id }}{% if r.quick %} <span class="font-sans text-[10px] text-amber-300" title="Estimate from {{ r.total }} questions; Finish adds the rest">quick</span>{% endif %}</td>
         <td class="px-2 py-1.5 text-center font-mono font-semibold text-slate-100" title="{{ r.passed }}/{{ r.total }}">{{ r.score }}%</td>
         <td class="px-2 py-1.5 text-center font-mono text-slate-400">{{ r.lo | round | int }}–{{ r.hi | round | int }}</td>
         <td class="px-2 py-1.5 text-center font-mono">
           {% if r.is_best %}<span class="text-emerald-400">best</span>
           {% elif not r.comparable %}<span class="text-slate-500" title="Tested on an older set of questions">other set</span>
-          {% else %}<span class="{{ 'text-rose-400' if r.p < 0.05 else 'text-slate-400' }}" title="only the best passed {{ r.best_only }}, only this one passed {{ r.own_only }}">{% if r.p < 0.001 %}worse, p&lt;0.001{% elif r.p < 0.05 %}worse, p={{ '%.3f' % r.p }}{% else %}not proven, p={{ '%.2f' % r.p }}{% endif %}</span>{% endif %}
+          {% else %}<span class="{{ 'text-rose-400' if r.p < 0.05 else 'text-slate-400' }}" title="only the best passed {{ r.best_only }}, only this one passed {{ r.own_only }}">{% if r.p < 0.05 and r.own_only > r.best_only %}better, p={{ '%.3f' % r.p }}{% elif r.p < 0.001 %}worse, p&lt;0.001{% elif r.p < 0.05 %}worse, p={{ '%.3f' % r.p }}{% else %}not proven, p={{ '%.2f' % r.p }}{% endif %}</span>{% endif %}
         </td>
         <td class="px-2 py-1.5 text-center font-mono font-semibold text-slate-100">
           {% if r.agentic.score is defined and r.agentic.score is not none %}<span title="{{ r.agentic.passed }}/{{ r.agentic.total }}, range {{ r.agentic.lo | round | int }}–{{ r.agentic.hi | round | int }}">{{ r.agentic.score }}%</span>{% else %}—{% endif %}</td>

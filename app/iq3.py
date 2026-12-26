@@ -53,6 +53,14 @@ def agent_available(suite: Path | None = None) -> bool:
     return all((d / n).is_file() for n in ("prompts.jsonl", "keys.jsonl", "worlds.py"))
 
 
+def quick_ids(suite: Path | None = None) -> set[str]:
+    """The questions of the quick test (SUITE/quick.json, one per family and difficulty), empty if there is none."""
+    try:
+        return set(json.loads(((suite or SUITE) / "quick.json").read_text()))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
 def form_hash(suite: Path, parts: str | tuple[str, ...] = PARTS) -> str:
     h = hashlib.sha256()
     for p in parts:
@@ -337,10 +345,11 @@ def mcnemar(a: dict[str, int], b: dict[str, int]) -> tuple[int, int, float]:
 def board(results: dict[str, dict]) -> list[dict]:
     """Models best first, each with its paired comparison to the best one on the same form."""
     order = sorted(results.items(), key=lambda kv: (-kv[1]["score"], kv[1].get("avg_tokens") or 0))
+    full = [kv for kv in order if not kv[1].get("quick")]
     if not order:
         return []
-    form = max(order, key=lambda kv: kv[1].get("tested_at") or "")[1].get("form")
-    top_id, top = next(kv for kv in order if kv[1].get("form") == form)
+    form = max(full or order, key=lambda kv: kv[1].get("tested_at") or "")[1].get("form")
+    top_id, top = next(kv for kv in full or order if kv[1].get("form") == form)
     out = []
     for mid, r in order:
         row = {"model_id": mid, **r, "is_best": mid == top_id, "comparable": r.get("form") == form}
@@ -352,13 +361,14 @@ def board(results: dict[str, dict]) -> list[dict]:
 
 # ---- continuing a run that broke off
 
-KEEP_PARTIAL = 14 * 86400
+KEEP_PARTIAL = 90 * 86400
 
 
-def _resume(runs: Path, run_id: str, sig: str) -> list[dict]:
-    """Start run_id's answer file with the answers an unfinished run of the same model, engine and questions left.
+def _resume(runs: Path, run_id: str, sig: str, fresh: bool = False) -> list[dict]:
+    """Start run_id's answer file with the answers an unfinished run of the same model, weights and questions left.
 
-    An unfinished run has a .part file beside its answers; it goes away when the run gets its score."""
+    An unfinished run has a .part file beside its answers; it goes away when the run gets its full score.
+    With fresh the saved answers are dropped."""
     kept: dict[str, dict] = {}
     for part in sorted(runs.glob("*.part")):
         old = part.with_suffix(".jsonl")
@@ -368,9 +378,11 @@ def _resume(runs: Path, run_id: str, sig: str) -> list[dict]:
             rows = [json.loads(line) for line in old.read_text(encoding="utf-8").splitlines() if line.endswith("}")]
         except (OSError, ValueError):
             continue
-        kept.update({r["id"]: r for r in rows if r.get("kind", r.get("outcome")) not in ("infra", "grader_error")})
+        if not fresh:
+            kept.update({r["id"]: r for r in rows if r.get("kind", r.get("outcome")) not in ("infra", "grader_error")})
         part.unlink()
-        old.unlink()
+        if not part.with_suffix(".verdicts.json").exists():     # a scored quick test keeps its answers
+            old.unlink()
 
     def private(p, fl):
         return os.open(p, fl, 0o600)
@@ -384,13 +396,18 @@ def _resume(runs: Path, run_id: str, sig: str) -> list[dict]:
 # ---- one run
 
 def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lambda tracker, step, done, total: None,
-        cancelled=lambda: False, suite: Path | None = None, engine: str = "") -> dict:
+        cancelled=lambda: False, suite: Path | None = None, engine: str = "", quick: bool = False,
+        fresh: bool = False) -> dict:
+    """All questions, or with quick only the short set; a later full run then goes on from its answers."""
     from .eta import Eta
 
     suite = suite or SUITE
     if not available(suite):
         raise RuntimeError(f"the IQ v3 questions are not installed in {suite}")
     items = load_items(suite)
+    short = quick_ids(suite) if quick else set()
+    if short:
+        items = [r for r in items if r["id"] in short]
     client = Client(endpoint)
     over = threading.Event()
 
@@ -403,7 +420,8 @@ def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lam
     runs = suite / "runs"
     runs.mkdir(mode=0o700, exist_ok=True)
     path = runs / f"{run_id}.jsonl"
-    replies = _resume(runs, run_id, f"{model_id} {form_hash(suite)} {engine}")
+    wanted = {r["id"] for r in items}
+    replies = [r for r in _resume(runs, run_id, f"{model_id} {form_hash(suite)} {engine}", fresh) if r["id"] in wanted]
     have = {r["id"] for r in replies}
     todo = [i for i in range(len(items)) if items[i]["id"] not in have]
     before = sum(r["wall_s"] for r in replies) / workers
@@ -454,8 +472,9 @@ def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lam
         with open(runs / f"{run_id}.verdicts.json", "w", encoding="utf-8",
                   opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
             json.dump(verdicts, f, ensure_ascii=False)
-        path.with_suffix(".part").unlink(missing_ok=True)
-        return {**res, "duration": round(secs), "form": form_hash(suite), "parallel": workers, "run_id": run_id}
+        if not short:
+            path.with_suffix(".part").unlink(missing_ok=True)
+        return {**res, "quick": bool(short), "duration": round(secs), "form": form_hash(suite), "parallel": workers, "run_id": run_id}
     finally:
         over.set()
 

@@ -1349,7 +1349,8 @@ def _store_result(model_id: str, test_type: str, result: dict, backend: str | No
     if test_type == "agentic":
         tr["agentic"] = result
     elif test_type in ("iq3", "agent3"):
-        tr[test_type] = result
+        if not result.get("quick") or not tr.get("iq3") or tr["iq3"].get("quick"):    # an estimate never replaces a full score
+            tr[test_type] = result
     elif test_type == "intelligence":
         tr["intelligence"] = result
 
@@ -1380,7 +1381,7 @@ def _process_job(job: dict) -> None:
                 result = _run_iq3(job, "iq3")
                 _update_registry(model_id, "iq3", result)     # kept even if the agent tasks then fail
             from . import iq3
-            if test_type == "agent3" or iq3.agent_available():
+            if test_type == "agent3" or (iq3.agent_available() and not result.get("quick")):
                 job["partial"] = result          # a repeat then needs only the agent tasks
                 agent = _run_iq3(job, "agent3")
                 del job["partial"]
@@ -1470,15 +1471,19 @@ def _run_iq3(job: dict, part: str) -> dict:
             _ensure_worker()            # the other card may have waited for this model to load
 
     workers = max(1, get_parallel_slots()) if get_iq_parallel() else 1
-    sig = engine_sig(model_id)
+    more = {}
+    if part == "iq3" and job.get("quick"):
+        from . import registry
+        old = (getattr(registry.get(model_id), "test_results", None) or {}).get("iq3")
+        more = {"quick": True, "fresh": bool(old)}     # asked for again: new answers
     try:
         res = (iq3.run if part == "iq3" else iq3.run_agent)(
                       settings.swap_endpoint, model_id, runlog.make_run_id(model_id, job_id),
                       min(workers, _sessions(model_id) or workers),
-                      progress=progress, cancelled=lambda: job_id in _cancelled, engine=sig)
+                      progress=progress, cancelled=lambda: job_id in _cancelled, engine=weights_of(model_id), **more)
     except iq3.Stopped:
         raise SwapctlError("cancelled") from None
-    return {**res, "tested_at": _now(), "engine": sig}
+    return {**res, "tested_at": _now(), "engine": engine_sig(model_id)}
 
 
 def _cmd(model_id: str) -> str:
@@ -1502,6 +1507,11 @@ def cmd_sig(cmd: str) -> str:
     cmd = re.sub(r"\S+-ram-gate \d+ ", "", cmd)                    # start-up check, not part of the engine
     cmd = re.sub(r"\S*/([^/\s]+\.(?:gguf|safetensors))", r"\1", cmd)   # a moved file is the same file
     return hashlib.sha256(cmd.encode()).hexdigest()[:16]
+
+
+def weights_of(model_id: str) -> str:
+    """The model files a server loads. Saved answers stay good for them, whatever the engine version."""
+    return " ".join(sorted(set(re.findall(r"([^/\s=]+\.(?:gguf|safetensors))", _cmd(model_id)))))
 
 
 def engine_sig(model_id: str) -> str:
@@ -1706,6 +1716,7 @@ def enqueue(
     profile: bool = False,
     preset: str = "",
     night: bool = False,
+    quick: bool = False,
 ) -> str:
     if test_type == "speed":
         from . import speedtest
@@ -1725,6 +1736,7 @@ def enqueue(
         "model_id": model_id,
         "device": device,
         "night": night,
+        "quick": quick,
         "size_gb": round(size_gb, 1),
         "test_type": test_type,
         "backend": backend,

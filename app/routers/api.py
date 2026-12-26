@@ -736,7 +736,8 @@ def test_run(
     profile: bool = Form(False),
     preset: str = Form("quick"),
 ):
-    """Queue a test. test_type: iq3 (IQ, then the agent tasks) | agent3 (agent tasks only) |
+    """Queue a test. test_type: iq3 (the quick IQ test) | iq3full (all IQ questions,
+    going on from the quick test, then the agent tasks) | agent3 (agent tasks only) |
     agentic (older repair task) | intelligence (the older
     IQ questions, for byte-identity checks between builds) | speed (preset quick or full)."""
     from .. import tester
@@ -760,9 +761,11 @@ def test_run(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elif test_type == "agentic":
         job_id = tester.enqueue(model_id, "agentic")
-    elif test_type in ("iq3", "agent3"):
+    elif test_type in ("iq3", "iq3full", "agent3"):
+        from .. import iq3
         try:
-            job_id = tester.enqueue(model_id, test_type)
+            job_id = tester.enqueue(model_id, "iq3" if test_type == "iq3full" else test_type,
+                                    quick=test_type == "iq3" and bool(iq3.quick_ids()))
         except SwapctlError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
@@ -801,10 +804,7 @@ def test_batch(
                 tester.enqueue(r.model_id, "intelligence")
                 queued += 1
         if do_iq3 and (scope != "missing" or not tr.get("iq3")):
-            tester.enqueue(r.model_id, "iq3")
-            queued += 1
-        elif do_iq3 and iq3.agent_available() and not tr.get("agent3"):
-            tester.enqueue(r.model_id, "agent3")
+            tester.enqueue(r.model_id, "iq3", quick=bool(iq3.quick_ids()))
             queued += 1
         if do_speed:
             if scope != "missing" or not speedtest.latest(r):

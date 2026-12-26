@@ -95,30 +95,44 @@ def _eligible() -> list:
     return out
 
 
+def _iq_time(r) -> float:
+    """Rough seconds of a quick IQ test: from the model's IQ result, else from its measured speed; unknown last."""
+    from . import speedtest
+
+    iq = (r.test_results or {}).get("iq3") or {}
+    if iq.get("duration") and iq.get("total"):
+        return iq["duration"] / iq["total"] * 39
+    head = (speedtest.latest(r) or {}).get("headline") or {}
+    rate = head.get("conc_agg_decode") or head.get("c1_decode")
+    return 39 * 3000 / rate if rate else float("inf")
+
+
 def missing(s: dict, failures: dict | None = None) -> list[tuple[str, str]]:
-    """(model, test type) still to run: speed first, it takes minutes, then the IQ tests."""
+    """(model, test type) still to run: speed first, it takes minutes, then every quick IQ test, and only when none is left the full ones.
+    IQ tests go from the fastest model to the slowest."""
     from . import iq3, speedtest, tester
 
     failures = failures or {}
-    iq, speed = [], []
-    for r in _eligible():
+    quick, full, speed = [], [], []
+    short = bool(iq3.quick_ids())
+    for r in sorted(_eligible(), key=_iq_time):
         mid, tr, now = r.model_id, r.test_results or {}, tester.engine_sig(r.model_id)
         if mid in s["skip"]:
             continue
         todo = None             # answers do not depend on the engine version, so an IQ result stays valid
-        if s["iq"] and iq3.available() and not tr.get("iq3"):
-            todo = "iq3"
+        if s["iq"] and iq3.available() and (not tr.get("iq3") or tr["iq3"].get("quick")):
+            todo = "quick" if short and not tr.get("iq3") else "iq3"
         elif s["iq"] and iq3.agent_available() and not tr.get("agent3"):
             todo = "agent3"
         if todo and failures.get(f"{mid} {todo} {now}", 0) < MAX_FAILURES:
-            iq.append((mid, todo))
+            (quick if todo == "quick" else full).append((mid, todo))
         if s["speed"]:
             last = speedtest.latest(r)
             changed = bool(last and s["changed"] and (last.get("engine") or {}).get("cmd")
                            and tester.cmd_sig(last["engine"]["cmd"]) != now)
             if (not last or changed) and failures.get(f"{mid} speed {now}", 0) < MAX_FAILURES:
                 speed.append((mid, "speed"))
-    return speed + iq
+    return speed + (quick or full)
 
 
 # ---- who else uses the machine
@@ -202,7 +216,8 @@ def _note_finished(jobs: list[dict]) -> None:
     with _state_lock:
         st = get_state()
         for j in jobs:
-            key = f"{j['model_id']} {j['test_type']} {tester.engine_sig(j['model_id'])}"
+            kind = "quick" if j.get("quick") else j["test_type"]
+            key = f"{j['model_id']} {kind} {tester.engine_sig(j['model_id'])}"
             res = j.get("result") or {}
             if j["status"] == "done":
                 st["failures"].pop(key, None)
@@ -219,7 +234,7 @@ def _note_finished(jobs: list[dict]) -> None:
                 if j["status"] == "error":
                     st["failures"][key] = st["failures"].get(key, 0) + 1
             st["log"].append({"ts": j.get("finished_at") or datetime.now(timezone.utc).isoformat(), "model_id": j["model_id"],
-                              "test": {"iq3": "IQ", "agent3": "agent"}.get(j["test_type"], j["test_type"]),
+                              "test": {"quick": "quick IQ", "iq3": "full IQ", "agent3": "agent"}.get(kind, kind),
                               "status": j["status"], "what": what})
         st["log"] = st["log"][-40:]
         _write(STATE_FILE, st)
@@ -277,7 +292,7 @@ def tick(now: datetime | None = None) -> str:
         dev = tester.placement(mid)[0]
         if mid in running or dev in busy or "both" in busy or (dev == "both" and busy):
             continue
-        tester.enqueue(mid, kind, night=True)
+        tester.enqueue(mid, "iq3" if kind == "quick" else kind, night=True, quick=kind == "quick")
         busy.add(dev)
     return "testing" if busy else "nothing is missing"
 
@@ -286,7 +301,7 @@ def overview() -> dict:
     s = get_settings()
     st = get_state()
     todo = missing(s, st["failures"])
-    names = {"iq3": "IQ + agent", "agent3": "agent", "speed": "speed"}
+    names = {"quick": "quick IQ", "iq3": "full IQ + agent", "agent3": "agent", "speed": "speed"}
     return {**s, "models": [r.model_id for r in _eligible()], "todo": [(m, names[k]) for m, k in todo],
             "status": _status["text"], "log": list(reversed(st["log"]))[:15],
             "given_up": sorted({" ".join(k.split()[:2]) for k, n in st["failures"].items() if n >= MAX_FAILURES})}
