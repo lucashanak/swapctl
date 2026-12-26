@@ -1,4 +1,7 @@
-"""Background model testing: intelligence, agentic and speed runs, one queued job at a time."""
+"""Background model testing: intelligence, agentic and speed runs from one queue.
+
+One job runs per graphics card: an IQ or agent test on the discrete card may run
+beside one on the integrated GPU. Everything that measures speed runs alone."""
 from __future__ import annotations
 
 import json
@@ -32,7 +35,10 @@ _cancelled: set[str] = set()
 # job_id -> eta.Eta of the running test; read on every status request, so the
 # time left moves between two answers.
 _trackers: dict = {}
-_worker_thread: threading.Thread | None = None
+_running: dict[str, dict] = {}      # job_id -> job with a live worker thread
+_registry_lock = threading.Lock()
+# Tests whose result does not depend on what the other card is doing.
+SHAREABLE = ("iq3", "agent3")
 
 
 def _now() -> str:
@@ -1312,6 +1318,11 @@ def _append_history(model_id: str, test_type: str, result: dict, backend: str | 
 
 
 def _update_registry(model_id: str, test_type: str, result: dict, backend: str | None = None) -> None:
+    with _registry_lock:            # two tests may end at the same moment
+        _store_result(model_id, test_type, result, backend)
+
+
+def _store_result(model_id: str, test_type: str, result: dict, backend: str | None = None) -> None:
     from . import registry
 
     rec = registry.get(model_id)
@@ -1362,13 +1373,15 @@ def _process_job(job: dict) -> None:
             result = _run_agentic_test(model_id, job_id=job.get("job_id", ""))
             _update_registry(model_id, "agentic", result)
         elif test_type in ("iq3", "agent3"):
-            result = {}
-            if test_type == "iq3":
+            result = job.pop("partial", None) or {}
+            if test_type == "iq3" and not result:
                 result = _run_iq3(job, "iq3")
                 _update_registry(model_id, "iq3", result)     # kept even if the agent tasks then fail
             from . import iq3
             if test_type == "agent3" or iq3.agent_available():
+                job["partial"] = result          # a repeat then needs only the agent tasks
                 agent = _run_iq3(job, "agent3")
+                del job["partial"]
                 _update_registry(model_id, "agent3", agent)
                 result = {**result, "agent": agent}
         elif test_type == "intelligence":
@@ -1405,7 +1418,12 @@ def _process_job(job: dict) -> None:
         log.exception("test failed for %s", model_id)
         with _lock:
             _cancelled.discard(job.get("job_id", ""))
-            if job["status"] != "cancelled":
+            if job["status"] != "cancelled" and job.get("shared") and not job.get("alone"):
+                # Memory is common to both cards, so the neighbour may be the cause.
+                job.update(status="queued", alone=True, shared=False, loaded=False, started_at=None,
+                           progress=None, note=f"repeating alone after: {exc}"[:300])
+                _queue.insert(0, job)
+            elif job["status"] != "cancelled":
                 job["status"] = "error"
                 job["error"] = str(exc)
                 job["finished_at"] = _now()
@@ -1443,6 +1461,11 @@ def _run_iq3(job: dict, part: str) -> dict:
             if tracker is not None:
                 _trackers[job_id] = tracker
             job["progress"] = {"step": step, "current": done, "total": total}
+            first = not job.get("loaded") and (step == "answering" or done > 0)
+            if first:
+                job["loaded"] = True
+        if first:
+            _ensure_worker()            # the other card may have waited for this model to load
 
     try:
         res = (iq3.run if part == "iq3" else iq3.run_agent)(
@@ -1463,23 +1486,78 @@ def _with_eta(job: dict) -> dict:
     return job
 
 
-def _worker_loop() -> None:
-    while True:
-        with _lock:
-            if not _queue:
-                return
-            job = _queue.pop(0)
+def _placement(model_id: str) -> tuple[str, float]:
+    """(card, size in GB) of a model; card is "igpu", "dgpu" or "both"."""
+    from . import registry, swap_config
 
+    try:
+        rec = registry.get(model_id)
+        size = (getattr(rec, "size_bytes", 0) or 0) / 2**30
+        return swap_config.device_of(swap_config.all_models().get(model_id) or {}), size
+    except Exception:
+        log.exception("cannot place %s, its test runs alone", model_id)
+        return "both", 0.0
+
+
+def _may_start(job: dict, running: list[dict]) -> bool:
+    """Whether a queued job may start beside the running ones."""
+    if not running:
+        return True
+    if len(running) > 1:
+        return False
+    other = running[0]
+    if any(j["test_type"] not in SHAREABLE or j.get("alone") for j in (job, other)):
+        return False
+    if {job.get("device"), other.get("device")} != {"igpu", "dgpu"}:
+        return False
+    if job["device"] == "igpu":
+        # The discrete card's model already holds host memory; a big model loading now could take the rest.
+        return 0 < job.get("size_gb", 0) <= settings.test_share_max_gb
+    # The other way round the start-up check of the discrete card sees what is really free, once the big one is in.
+    return bool(other.get("loaded"))
+
+
+def _next_job() -> dict | None:
+    """The next job to start, or None. Call with _lock held.
+
+    Queue order is kept per card: a job may pass only those that wait for a card it does not use."""
+    running = list(_running.values())
+    waiting: set[str] = set()
+    for job in _queue:
+        dev = job.get("device", "both")
+        if dev in waiting or "both" in waiting:
+            continue
+        if _may_start(job, running):
+            return job
+        busy = {j.get("device") for j in running}
+        if job["test_type"] not in SHAREABLE or job.get("alone") or dev == "both" or dev not in busy:
+            return None                 # it waits for the whole machine or for memory: nobody passes it
+        waiting.add(dev)
+    return None
+
+
+def _work(job: dict) -> None:
+    try:
         _process_job(job)
+    finally:
+        with _lock:
+            _running.pop(job["job_id"], None)
+        _ensure_worker()
 
 
 def _ensure_worker() -> None:
-    global _worker_thread
-    with _lock:
-        if _worker_thread is not None and _worker_thread.is_alive():
-            return
-        _worker_thread = threading.Thread(target=_worker_loop, daemon=True)
-        _worker_thread.start()
+    """Start every queued job that may run now."""
+    while True:
+        with _lock:
+            job = _next_job()
+            if job is None:
+                return
+            _queue.remove(job)
+            for j in _running.values():
+                j["shared"] = True
+            job["shared"] = bool(_running)
+            _running[job["job_id"]] = job
+        threading.Thread(target=_work, args=(job,), daemon=True).start()
 
 
 def _run_agentic_test(model_id: str, scenario: str = "s2", job_id: str = "") -> dict:
@@ -1609,9 +1687,12 @@ def enqueue(
             raise SwapctlError("reference_run is only supported for intelligence runs")
         _validate_reference(model_id, reference_run, only_failed)
     job_id = uuid.uuid4().hex[:12]
+    device, size_gb = _placement(model_id)
     job = {
         "job_id": job_id,
         "model_id": model_id,
+        "device": device,
+        "size_gb": round(size_gb, 1),
         "test_type": test_type,
         "backend": backend,
         "only_failed": only_failed,

@@ -155,6 +155,7 @@ swapctl is configured through environment variables (or `/etc/swapctl.env`):
 | `SWAPCTL_ZFS_REWRITE_HOST` | *(empty, off)* | ssh target that can run `zfs` on the models dataset, e.g. `root@zfs-host` |
 | `SWAPCTL_ZFS_DATASET` | *(empty, off)* | ZFS dataset mounted at `SWAPCTL_MODELS_DIR` |
 | `SWAPCTL_ZFS_SMALL_RECORDSIZE` | `16K` | Record size for files read row by row at decode time |
+| `SWAPCTL_TEST_SHARE_MAX_GB` | `70` | IQ tests run on both graphics cards at once; an integrated-GPU model above this size does not load beside a discrete-card test |
 | `SWAPCTL_SPEED_GPU_LOCK` | *(empty, off)* | flock file the speed test holds exclusively while it runs |
 | `SWAPCTL_SPEED_BUILD_LOCK` | *(empty, off)* | flock file the speed test holds shared while it runs |
 | `SWAPCTL_SPEED_LOCK_TIMEOUT` | `14400` | Seconds a speed test waits for those locks before failing |

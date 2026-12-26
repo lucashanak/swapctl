@@ -1641,6 +1641,14 @@ def _is_dgpu_block(block: dict) -> bool:
     return DGPU_MARKER in cmd
 
 
+def device_of(block: dict) -> str:
+    """Which card serves this model: "igpu", "dgpu", or "both" for a model split over the two."""
+    cmd = block.get("cmd", "") if isinstance(block, dict) else ""
+    if "SWAPCTL_DEVICE=both" in cmd or re.search(r"\bGUFO_\w*SPLIT=1\b", cmd):
+        return "both"
+    return "dgpu" if _is_dgpu_block(block) else "igpu"
+
+
 def _set_expansions(expr: str) -> int:
     n = 1
     for grp in re.findall(r"\(([^)]*)\)", expr):
