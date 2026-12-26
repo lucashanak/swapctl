@@ -565,7 +565,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
             "intelligence": iq or None,
             "old_iq": tr.get("intelligence") if iq3.available() else None,
             "iq_duration": iq_dur,
-            "agentic": tr.get("agentic"),
+            "agentic": iq3.current_agent(tr) or None,
         })
 
     snap_vram = snap.get("vram") or {}
@@ -632,7 +632,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         "testing.html",
         {"models": models, "jobs": jobs, "queue_len": tester.queue_length(),
          "active_tab": "models", "iq_categories": iq_categories,
-         "iq3_board": iq3_board, "iq3_available": iq3.available(),
+         "iq3_board": iq3_board, "iq3_available": iq3.available(), "agent_available": iq3.agent_available(),
          "draft_candidates": draft_candidates,
          "npu_models": npu_installed, "npu_testing": npu_testing,
          "status": status, "power": power_state,

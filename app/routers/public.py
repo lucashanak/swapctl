@@ -98,7 +98,7 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
     for r in records:
         tr = r.test_results or {}
         iq = iq3.current(tr)
-        ag = tr.get("agentic") or {}
+        ag = iq3.current_agent(tr)
         if not iq.get("score") and not ag.get("score"):
             continue
 
@@ -125,7 +125,7 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
             "iq_dur": iq_duration(iq),
             "degraded": bool(iq.get("degraded")),
             "ag": ag.get("score"),
-            "solve": ag.get("solve_rate"),
+            "solve": ag.get("solve_rate", ag.get("score")),
             "turns": ag.get("avg_turns"),
             "tools": ag.get("avg_tool_calls"),
             "gen": gen or None,
@@ -212,7 +212,7 @@ def public_models() -> HTMLResponse:
         + _main_table(rows)
         + ("<h2>IQ test po kategoriích</h2>" + _cat_table(rows, cats) if cats else "")
         + "<p class='note'>Skóre je poslední výsledek na model, ne průměr přes historii. "
-          "<b>rozmezí</b> je 95% interval skóre, <b>solve</b> podíl vyřešených epizod agentického testu, "
+          "<b>rozmezí</b> je 95% interval skóre, <b>solve</b> podíl vyřešených úloh s nástroji, "
           "<b>t/s</b> generování a <b>pp t/s</b> zpracování promptu, obojí nejlepší naměřené.</p>"
     )
     return HTMLResponse(page, headers={"Cache-Control": "public, max-age=60"})

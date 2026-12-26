@@ -5,6 +5,9 @@ out of this public repository: they live in SUITE on the node (parts a, b, c,
 each with prompts.jsonl, keys.jsonl and grader.py), readable by root only. Raw
 replies go to SUITE/runs. Model code is graded inside bubblewrap.
 
+A second score comes from tool-use tasks (SUITE/agent, 36 episodes in four
+simulated workplaces): run_agent. It is never mixed into the IQ score.
+
 Two models are compared question by question (exact McNemar test), so a run is
 comparable only with runs on the same form.
 """
@@ -45,15 +48,20 @@ def available(suite: Path | None = None) -> bool:
     return all((d / p / n).is_file() for p in PARTS for n in ("prompts.jsonl", "keys.jsonl", "grader.py"))
 
 
-def form_hash(suite: Path) -> str:
+def agent_available(suite: Path | None = None) -> bool:
+    d = (suite or SUITE) / "agent"
+    return all((d / n).is_file() for n in ("prompts.jsonl", "keys.jsonl", "worlds.py"))
+
+
+def form_hash(suite: Path, parts: str | tuple[str, ...] = PARTS) -> str:
     h = hashlib.sha256()
-    for p in PARTS:
+    for p in parts:
         h.update((suite / p / "prompts.jsonl").read_bytes())
     return h.hexdigest()[:16]
 
 
-def load_items(suite: Path) -> list[dict]:
-    items = [{**r, "part": p} for p in PARTS for r in _rows(suite / p / "prompts.jsonl")]
+def load_items(suite: Path, parts: str | tuple[str, ...] = PARTS) -> list[dict]:
+    items = [{**r, "part": p} for p in parts for r in _rows(suite / p / "prompts.jsonl")]
     # A fixed mixed order, the same for every model.
     return sorted(items, key=lambda r: hashlib.sha256(r["id"].encode()).hexdigest())
 
@@ -64,12 +72,18 @@ FAMILIES = {
     "a3": "state tracking", "a4": "changed rules", "a5": "counting and number maths", "a6": "conclusions from incomplete facts",
     "a9": "long text, tracing a chain", "b4": "code, transforming records", "b5": "repair, several local bugs", "b6": "repair, rule broken across functions",
     "c1": "Czech noun phrases", "c2": "Czech numerals", "c4": "Czech sentence rewriting", "c8": "tables and quoting", "c10": "rule sequences",
+    "b11": "repairing a repository", "b12": "ticket desk", "b13": "stock and orders", "b14": "calendar and files",
 }
 
 
 def current(test_results: dict | None) -> dict:
     """The IQ result shown everywhere: IQ v3 where its questions are installed, else the older test."""
     return (test_results or {}).get("iq3" if available() else "intelligence") or {}
+
+
+def current_agent(test_results: dict | None) -> dict:
+    """The agent result shown everywhere, same rule as current()."""
+    return (test_results or {}).get("agent3" if agent_available() else "agentic") or {}
 
 
 def categories() -> list[str]:
@@ -154,9 +168,11 @@ class Client:
                 self._open.discard(c)
             c.close()
 
-    def ask(self, model: str, prompt: str, tries: int = 3) -> tuple[dict | None, str, str]:
-        body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": CEILING,
-                "temperature": 0, "chat_template_kwargs": {"enable_thinking": True}}
+    def ask(self, model: str, messages: str | list[dict], tries: int = 3, **more) -> tuple[dict | None, str, str]:
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        body = {"model": model, "messages": messages, "max_tokens": CEILING,
+                "temperature": 0, "chat_template_kwargs": {"enable_thinking": True}, **more}
         for i in range(tries):
             d, kind, why = self.chat(body, CEILING / 5 + 300)
             if kind != "infra":
@@ -176,14 +192,14 @@ def _record(row: dict, d: dict | None, kind: str, why: str, wall: float) -> dict
             "wall_s": round(wall, 2), "timings": (d or {}).get("timings")}
 
 
-def expected_seconds(suite: Path, model_id: str, items: list[dict]) -> tuple[list[float], bool]:
+def expected_seconds(suite: Path, model_id: str, items: list[dict], runs: Path | None = None) -> tuple[list[float], bool]:
     """Seconds per question for the time estimate: this model's last run, else other runs, else weights.json."""
     def cell(r: dict) -> str:
         return f"{r['family']}.{r['rung']}"
     own: dict[str, float] = {}
     pool: dict[str, list[float]] = {}
     others = 0
-    for path in sorted((suite / "runs").glob("*.jsonl"), reverse=True):
+    for path in sorted((runs or suite / "runs").glob("*.jsonl"), reverse=True):
         mine = path.stem.split("-", 1)[-1].rsplit("-", 1)[0] == model_id
         if not mine and others >= 6:
             continue
@@ -409,7 +425,158 @@ def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lam
         over.set()
 
 
+# ---- tool-use tasks
+
+def _episode(client: Client, model: str, row: dict, key: dict, world_cls) -> dict:
+    """One task: the model calls tools in a simulated workplace until it stops; the end state is checked, not the way."""
+    w, t0 = world_cls(row, key), time.monotonic()
+    msgs = ([{"role": "system", "content": row["system"]}] if row.get("system") else [])
+    msgs.append({"role": "user", "content": row["prompt"]})
+    limit, turns, tokens, last = key["meta"]["max_turns"], 0, 0, ""
+    outcome, why, parts, log = None, "", {}, []
+    while outcome is None:
+        if turns >= limit:
+            outcome, why = "fail", f"turn limit {limit}"
+            break
+        d, kind, err = client.ask(model, msgs, tools=w.tools())
+        if kind != "ok":
+            outcome, why = kind, err
+            break
+        turns += 1
+        c = d["choices"][0]
+        m = c["message"]
+        tokens += (d.get("usage") or {}).get("completion_tokens") or 0
+        if c.get("finish_reason") == "length":
+            outcome, why = "unfinished", "token ceiling"
+            break
+        msgs.append(m)                     # exactly as the server sent it, reasoning included
+        calls = m.get("tool_calls") or []
+        for tc in calls:
+            fn = tc.get("function") or {}
+            res = w.call(fn.get("name"), fn.get("arguments"))
+            log.append({"call": fn.get("name"), "args": fn.get("arguments"), "result": res[:600]})
+            msgs.append({"role": "tool", "tool_call_id": tc.get("id"), "content": res})
+        if not calls:
+            last = m.get("content") or ""
+            log.append({"say": last})
+            nxt = w.user_reply(last)
+            if nxt is None:
+                break
+            log.append({"user": nxt})
+            msgs.append({"role": "user", "content": nxt})
+    if outcome is None:
+        try:
+            v = w.finish(last)
+            outcome, why, parts = v["verdict"], v["detail"], v["parts"]
+        except Exception as e:
+            outcome, why = "grader_error", f"{type(e).__name__}: {e}"[:300]
+    return {"id": row["id"], "family": row["family"], "category": "agent", "rung": row["rung"], "outcome": outcome,
+            "why": why, "turns": turns, "completion_tokens": tokens, "parts": parts,
+            "wall_s": round(time.monotonic() - t0, 2), "log": log}
+
+
+def _agent_child(suite: Path, endpoint: str, model: str, out: Path, workers: int) -> None:
+    """Child process: plays every task. The private workplace code never loads into swapctl, and killing this
+    process cancels the run. Prints one JSON line when a task starts and one when it ends."""
+    d = suite.resolve() / "agent"
+    sys.path[:0] = [str(d), str(d.parent / "common")]
+    from worlds import World  # type: ignore[import-not-found]
+    items = load_items(suite, ("agent",))
+    keys = {k["id"]: k for k in _rows(d / "keys.jsonl")}
+    client, say = Client(endpoint), threading.Lock()
+
+    def tell(**kw) -> None:
+        with say:
+            print(json.dumps(kw), flush=True)
+
+    def work(i: int) -> dict:
+        tell(begin=i)
+        return _episode(client, model, items[i], keys[items[i]["id"]], World)
+    fails = 0
+    with open(out, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f, \
+            ThreadPoolExecutor(workers) as pool:
+        futs = {pool.submit(work, i): i for i in range(len(items))}
+        for fut in as_completed(futs):
+            try:
+                r = fut.result()
+            except Stopped:
+                continue
+            fails = fails + 1 if r["outcome"] == "infra" else 0
+            if fails >= MAX_FAILS:
+                client.stop()
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.flush()
+            tell(end=futs[fut])
+
+
+def run_agent(endpoint: str, model_id: str, run_id: str, workers: int, *,
+              progress=lambda tracker, step, done, total: None, cancelled=lambda: False, suite: Path | None = None) -> dict:
+    from .eta import Eta
+
+    suite = suite or SUITE
+    if not agent_available(suite):
+        raise RuntimeError(f"the agent tasks are not installed in {suite}")
+    items = load_items(suite, ("agent",))
+    runs = suite / "runs" / "agent"
+    runs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = runs / f"{run_id}.jsonl"
+    weights, own = expected_seconds(suite, model_id, items, runs)
+    tracker = Eta(weights, workers, own_history=own)
+    progress(tracker, "agent tasks", 0, len(items))
+    t0, done, over = time.monotonic(), 0, threading.Event()
+    child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "_agent", str(suite), endpoint, model_id,
+                              str(out), str(workers)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def watch() -> None:
+        while not over.wait(1):
+            if cancelled():
+                child.kill()
+                return
+    threading.Thread(target=watch, daemon=True).start()
+    err: list[str] = []
+    reader = threading.Thread(target=lambda: err.append(child.stderr.read()), daemon=True)
+    reader.start()
+    try:
+        for line in child.stdout:
+            e = json.loads(line)
+            if "begin" in e:
+                tracker.begin(e["begin"])
+            else:
+                tracker.end(e["end"])
+                done += 1
+                progress(tracker, "agent tasks", done, len(items))
+        rc = child.wait()
+    finally:
+        over.set()
+        child.kill()
+        child.wait()
+        reader.join(5)
+    if cancelled():
+        raise Stopped("cancelled")
+    eps = _rows(out)
+    lost = [e for e in eps if e["outcome"] in ("infra", "grader_error")]
+    if rc or lost or len(eps) != len(items):
+        why = f"{lost[0]['id']}: {lost[0]['why']}" if lost else "".join(err)[-300:]
+        raise RuntimeError(f"{len(items) - len(eps) + len(lost)} agent tasks broke off, no agent score stored; {why}")
+    res = summarize(eps, {e["id"]: e for e in eps})
+    fams: dict[str, dict] = {}
+    for e in eps:
+        g = fams.setdefault(e["family"], {"name": FAMILIES.get(e["family"], e["family"]), "passed": 0, "total": 0, "turns": 0})
+        g["total"] += 1
+        g["passed"] += e["outcome"] == "pass"
+        g["turns"] += e["turns"]
+    for g in fams.values():
+        g["turns"] = round(g["turns"] / g["total"], 1)
+    return {**{k: res[k] for k in ("score", "passed", "total", "lo", "hi", "rungs", "unfinished", "avg_tokens", "outcomes")},
+            "families": list(fams.values()), "avg_turns": round(statistics.mean(e["turns"] for e in eps), 1),
+            "avg_tool_calls": round(statistics.mean((e["parts"] or {}).get("calls") or 0 for e in eps), 1),
+            "duration": round(time.monotonic() - t0), "form": form_hash(suite, ("agent",)), "parallel": workers, "run_id": run_id}
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[1] != "_part":
-        sys.exit("internal: iq3.py _part SUITE PART")
-    _grade_part(Path(sys.argv[2]), sys.argv[3])
+    if len(sys.argv) == 4 and sys.argv[1] == "_part":
+        _grade_part(Path(sys.argv[2]), sys.argv[3])
+    elif len(sys.argv) == 7 and sys.argv[1] == "_agent":
+        _agent_child(Path(sys.argv[2]), sys.argv[3], sys.argv[4], Path(sys.argv[5]), int(sys.argv[6]))
+    else:
+        sys.exit("internal: iq3.py _part SUITE PART | _agent SUITE ENDPOINT MODEL OUT WORKERS")

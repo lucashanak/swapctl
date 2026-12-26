@@ -36,4 +36,19 @@
     </tbody>
   </table>
   {% endif %}
+  {% if agent %}
+  <table class="w-full text-xs">
+    <thead class="text-left text-slate-400 text-[10px] uppercase"><tr>
+      <th class="py-1">Agent tasks <span class="font-mono text-slate-200 text-xs">{{ agent.score }}%</span></th>
+      <th class="py-1 text-center">Solved</th><th class="py-1 text-right">Turns</th>
+    </tr></thead>
+    <tbody class="divide-y divide-slate-700/50">
+      {% for f in agent.families %}
+      <tr><td class="py-1 text-slate-300">{{ f.name }}</td>
+        <td class="py-1 text-center font-mono text-slate-200">{{ f.passed }}/{{ f.total }}</td>
+        <td class="py-1 text-right font-mono text-slate-400">{{ f.turns }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
 </div>

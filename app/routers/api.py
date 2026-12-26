@@ -736,7 +736,8 @@ def test_run(
     profile: bool = Form(False),
     preset: str = Form("quick"),
 ):
-    """Queue a test. test_type: iq3 | agentic | intelligence (the older
+    """Queue a test. test_type: iq3 (IQ, then the agent tasks) | agent3 (agent tasks only) |
+    agentic (older repair task) | intelligence (the older
     IQ questions, for byte-identity checks between builds) | speed (preset quick or full)."""
     from .. import tester
 
@@ -759,9 +760,9 @@ def test_run(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elif test_type == "agentic":
         job_id = tester.enqueue(model_id, "agentic")
-    elif test_type == "iq3":
+    elif test_type in ("iq3", "agent3"):
         try:
-            job_id = tester.enqueue(model_id, "iq3")
+            job_id = tester.enqueue(model_id, test_type)
         except SwapctlError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
@@ -801,6 +802,9 @@ def test_batch(
                 queued += 1
         if do_iq3 and (scope != "missing" or not tr.get("iq3")):
             tester.enqueue(r.model_id, "iq3")
+            queued += 1
+        elif do_iq3 and iq3.agent_available() and not tr.get("agent3"):
+            tester.enqueue(r.model_id, "agent3")
             queued += 1
         if do_speed:
             if scope != "missing" or not speedtest.latest(r):
@@ -948,9 +952,10 @@ def test_iq_detail(request: Request, model_id: str):
             request,
             "partials/iq3_detail.html" if iq3.available() else "partials/iq_detail.html",
             {"model_id": model_id, "iq": iq,
+             "agent": iq3.current_agent(tr) if iq3.agent_available() else {},
              "families": iq3.details(iq.get("run_id") or "") if iq3.available() else []},
         )
-    return JSONResponse({"model_id": model_id, "iq": iq, "intelligence": tr.get("intelligence")})
+    return JSONResponse({"model_id": model_id, "iq": iq, "agent": iq3.current_agent(tr), "intelligence": tr.get("intelligence")})
 
 
 @router.get("/test/speed/{model_id}")

@@ -152,3 +152,75 @@ def test_details_give_counts_only(tmp_path, server):
     rows = iq3.details("r9", suite)
     assert [(r["name"], r["passed"], r["total"]) for r in rows] == [("b1", 0, 4), ("Czech noun phrases", 4, 4), ("a1", 4, 4)]
     assert set(rows[0]) == {"name", "category", "passed", "total", "unfinished", "tokens"}
+
+
+WORLD = '''
+class World:
+    def __init__(self, row, key): self.row, self.n = row, 0
+    def tools(self): return [{"type": "function", "function": {"name": "step", "parameters": {}}}]
+    def call(self, name, args): self.n += 1; return "done"
+    def user_reply(self, text): return None
+    def finish(self, text): return {"verdict": "pass" if self.n == 1 else "fail", "detail": "", "parts": {"calls": self.n}}
+'''
+
+
+def add_agent(suite, n=3):
+    d = suite / "agent"
+    d.mkdir()
+    (d / "worlds.py").write_text(WORLD)
+    ids = [f"A.b11.r2.{i:02}" for i in range(n)]
+    (d / "prompts.jsonl").write_text("".join(json.dumps(
+        {"id": i, "family": "b11", "category": "agentic", "rung": 2, "prompt": i, "system": "s", "tools": []}) + "\n" for i in ids))
+    (d / "keys.jsonl").write_text("".join(json.dumps({"id": i, "key": {}, "meta": {"max_turns": 4}}) + "\n" for i in ids))
+
+
+@pytest.fixture
+def agent_server():
+    """Calls the tool once, then answers; the task ending in 01 answers without the tool. status can be made 500."""
+    state = {"status": 200, "delay": 0}
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            import time
+            b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            time.sleep(state["delay"])
+            done = b["messages"][-1]["role"] == "tool" or b["messages"][1]["content"].endswith("01")
+            m = {"role": "assistant", "content": "ok"} if done else {
+                "role": "assistant", "content": None, "tool_calls": [{"id": "1", "function": {"name": "step", "arguments": "{}"}}]}
+            raw = json.dumps({"choices": [{"message": m, "finish_reason": "stop"}], "usage": {"completion_tokens": 5}}).encode()
+            self.send_response(state["status"])
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    state["url"] = f"http://127.0.0.1:{s.server_port}"
+    yield state
+    s.shutdown()
+
+
+def test_agent_tasks_are_scored_apart_from_the_iq(tmp_path, agent_server):
+    suite = make_suite(tmp_path / "s")
+    before = iq3.form_hash(suite)
+    add_agent(suite)
+    assert iq3.form_hash(suite) == before
+    seen = []
+    r = iq3.run_agent(agent_server["url"], "m", "20260101T000000Z-m-x", 2, suite=suite, progress=lambda t, s, d, n: seen.append((s, d, n)))
+    assert (r["passed"], r["total"], r["avg_turns"]) == (2, 3, 1.7)
+    assert r["families"] == [{"name": "repairing a repository", "passed": 2, "total": 3, "turns": 1.7}]
+    assert seen[-1] == ("agent tasks", 3, 3)
+    assert not list((suite / "runs").glob("*.jsonl"))       # never mistaken for an IQ run
+
+
+def test_agent_run_can_be_cancelled(tmp_path, agent_server):
+    import time
+    suite = make_suite(tmp_path / "s")
+    add_agent(suite)
+    agent_server["delay"] = 15
+    t = time.monotonic()
+    with pytest.raises(iq3.Stopped):
+        iq3.run_agent(agent_server["url"], "m", "r", 2, suite=suite, cancelled=lambda: time.monotonic() - t > 1)
+    assert time.monotonic() - t < 6

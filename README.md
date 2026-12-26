@@ -62,7 +62,9 @@ removal and updates, view VRAM estimates.
 
 ### IQ benchmark
 The IQ test (`test_type=iq3`) asks 117 generated questions in six categories, grades
-them with a program and compares models question by question. Its questions, keys and
+them with a program and compares models question by question. It then plays 36 tool-use
+tasks in simulated workplaces, scored on their own as **Agent** (`test_type=agent3` runs
+only those). Its questions, keys and
 graders are not part of this repository: they are read from
 `/var/lib/swapctl/suites/iq3` (`SWAPCTL_IQ3_DIR`), and grading needs `bubblewrap`.
 Without them swapctl falls back to the older test below.

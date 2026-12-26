@@ -1335,8 +1335,8 @@ def _update_registry(model_id: str, test_type: str, result: dict, backend: str |
 
     if test_type == "agentic":
         tr["agentic"] = result
-    elif test_type == "iq3":
-        tr["iq3"] = result
+    elif test_type in ("iq3", "agent3"):
+        tr[test_type] = result
     elif test_type == "intelligence":
         tr["intelligence"] = result
 
@@ -1361,9 +1361,16 @@ def _process_job(job: dict) -> None:
         elif test_type == "agentic":
             result = _run_agentic_test(model_id, job_id=job.get("job_id", ""))
             _update_registry(model_id, "agentic", result)
-        elif test_type == "iq3":
-            result = _run_iq3(job)
-            _update_registry(model_id, "iq3", result)
+        elif test_type in ("iq3", "agent3"):
+            result = {}
+            if test_type == "iq3":
+                result = _run_iq3(job, "iq3")
+                _update_registry(model_id, "iq3", result)     # kept even if the agent tasks then fail
+            from . import iq3
+            if test_type == "agent3" or iq3.agent_available():
+                agent = _run_iq3(job, "agent3")
+                _update_registry(model_id, "agent3", agent)
+                result = {**result, "agent": agent}
         elif test_type == "intelligence":
             result = _run_intelligence_test(
                 model_id, job_id=job.get("job_id", ""), only_failed=job.get("only_failed", False),
@@ -1424,8 +1431,8 @@ def _run_speed(job: dict) -> dict:
     return result
 
 
-def _run_iq3(job: dict) -> dict:
-    """IQ v3 (app.iq3): the questions are private to the node, the grading needs no judge."""
+def _run_iq3(job: dict, part: str) -> dict:
+    """The IQ questions ("iq3") or the tool-use tasks ("agent3") of app.iq3; both are private to the node."""
     from . import iq3
     from .config import get_iq_parallel, get_parallel_slots
 
@@ -1438,7 +1445,8 @@ def _run_iq3(job: dict) -> dict:
             job["progress"] = {"step": step, "current": done, "total": total}
 
     try:
-        res = iq3.run(settings.swap_endpoint, model_id, runlog.make_run_id(model_id, job_id),
+        res = (iq3.run if part == "iq3" else iq3.run_agent)(
+                      settings.swap_endpoint, model_id, runlog.make_run_id(model_id, job_id),
                       max(1, get_parallel_slots()) if get_iq_parallel() else 1,
                       progress=progress, cancelled=lambda: job_id in _cancelled)
     except iq3.Stopped:
@@ -1592,9 +1600,9 @@ def enqueue(
     if test_type == "speed":
         from . import speedtest
         speedtest.plan(preset or "quick")  # unknown preset -> SwapctlError now, not in the worker
-    if test_type == "iq3":
+    if test_type in ("iq3", "agent3"):
         from . import iq3
-        if not iq3.available():
+        if not (iq3.available() if test_type == "iq3" else iq3.agent_available()):
             raise SwapctlError(f"the IQ v3 questions are not installed in {iq3.SUITE}")
     if reference_run:
         if test_type != "intelligence":
