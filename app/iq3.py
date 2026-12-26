@@ -350,10 +350,41 @@ def board(results: dict[str, dict]) -> list[dict]:
     return out
 
 
+# ---- continuing a run that broke off
+
+KEEP_PARTIAL = 14 * 86400
+
+
+def _resume(runs: Path, run_id: str, sig: str) -> list[dict]:
+    """Start run_id's answer file with the answers an unfinished run of the same model, engine and questions left.
+
+    An unfinished run has a .part file beside its answers; it goes away when the run gets its score."""
+    kept: dict[str, dict] = {}
+    for part in sorted(runs.glob("*.part")):
+        old = part.with_suffix(".jsonl")
+        try:
+            if part.read_text() != sig or time.time() - part.stat().st_mtime > KEEP_PARTIAL:
+                continue
+            rows = [json.loads(line) for line in old.read_text(encoding="utf-8").splitlines() if line.endswith("}")]
+        except (OSError, ValueError):
+            continue
+        kept.update({r["id"]: r for r in rows if r.get("kind", r.get("outcome")) not in ("infra", "grader_error")})
+        part.unlink()
+        old.unlink()
+
+    def private(p, fl):
+        return os.open(p, fl, 0o600)
+    with open(runs / f"{run_id}.jsonl", "w", encoding="utf-8", opener=private) as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in kept.values())
+    with open(runs / f"{run_id}.part", "w", encoding="utf-8", opener=private) as f:
+        f.write(sig)
+    return list(kept.values())
+
+
 # ---- one run
 
 def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lambda tracker, step, done, total: None,
-        cancelled=lambda: False, suite: Path | None = None) -> dict:
+        cancelled=lambda: False, suite: Path | None = None, engine: str = "") -> dict:
     from .eta import Eta
 
     suite = suite or SUITE
@@ -372,29 +403,32 @@ def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lam
     runs = suite / "runs"
     runs.mkdir(mode=0o700, exist_ok=True)
     path = runs / f"{run_id}.jsonl"
-    replies: list[dict] = []
+    replies = _resume(runs, run_id, f"{model_id} {form_hash(suite)} {engine}")
+    have = {r["id"] for r in replies}
+    todo = [i for i in range(len(items)) if items[i]["id"] not in have]
+    before = sum(r["wall_s"] for r in replies) / workers
     try:
         progress(None, "loading model", 0, len(items))
         d, kind, why = client.ask(model_id, "What is 17 * 23? End with a line 'ANSWER: <number>'.")
         if kind != "ok":
             raise RuntimeError(f"the model did not answer the first request: {why}")
         weights, own = expected_seconds(suite, model_id, items)
-        tracker = Eta(weights, workers, own_history=own)
+        tracker = Eta([weights[i] for i in todo], workers, own_history=own)
         t0 = time.monotonic()
-        progress(tracker, "answering", 0, len(items))
+        progress(tracker, "answering", len(replies), len(items))
 
-        def work(i: int) -> dict:
+        def work(n: int) -> dict:
             if client.stopped.is_set():
                 raise Stopped
-            tracker.begin(i)
+            i = todo[n]
+            tracker.begin(n)
             t = time.monotonic()
             d, kind, why = client.ask(model_id, items[i]["prompt"])
-            tracker.end(i)
+            tracker.end(n)
             return _record(items[i], d, kind, why, time.monotonic() - t)
         fails, lost = 0, []
-        with open(path, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f, \
-                ThreadPoolExecutor(workers) as pool:
-            for fut in as_completed([pool.submit(work, i) for i in range(len(items))]):
+        with open(path, "a", encoding="utf-8") as f, ThreadPoolExecutor(workers) as pool:
+            for fut in as_completed([pool.submit(work, n) for n in range(len(todo))]):
                 try:
                     rec = fut.result()
                 except Stopped:
@@ -410,7 +444,7 @@ def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lam
                 f.flush()
                 replies.append(rec)
                 progress(tracker, "answering", len(replies), len(items))
-        secs = time.monotonic() - t0
+        secs = time.monotonic() - t0 + before
         if cancelled():
             raise Stopped("cancelled")
         if len(replies) != len(items):
@@ -420,6 +454,7 @@ def run(endpoint: str, model_id: str, run_id: str, workers: int, *, progress=lam
         with open(runs / f"{run_id}.verdicts.json", "w", encoding="utf-8",
                   opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
             json.dump(verdicts, f, ensure_ascii=False)
+        path.with_suffix(".part").unlink(missing_ok=True)
         return {**res, "duration": round(secs), "form": form_hash(suite), "parallel": workers, "run_id": run_id}
     finally:
         over.set()
@@ -481,7 +516,8 @@ def _agent_child(suite: Path, endpoint: str, model: str, out: Path, workers: int
     d = suite.resolve() / "agent"
     sys.path[:0] = [str(d), str(d.parent / "common")]
     from worlds import World  # type: ignore[import-not-found]
-    items = load_items(suite, ("agent",))
+    have = {r["id"] for r in _rows(out)}
+    items = [r for r in load_items(suite, ("agent",)) if r["id"] not in have]
     keys = {k["id"]: k for k in _rows(d / "keys.jsonl")}
     client, say = Client(endpoint), threading.Lock()
 
@@ -493,8 +529,7 @@ def _agent_child(suite: Path, endpoint: str, model: str, out: Path, workers: int
         tell(begin=i)
         return _episode(client, model, items[i], keys[items[i]["id"]], World)
     fails = 0
-    with open(out, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f, \
-            ThreadPoolExecutor(workers) as pool:
+    with open(out, "a", encoding="utf-8") as f, ThreadPoolExecutor(workers) as pool:
         futs = {pool.submit(work, i): i for i in range(len(items))}
         for fut in as_completed(futs):
             try:
@@ -510,7 +545,8 @@ def _agent_child(suite: Path, endpoint: str, model: str, out: Path, workers: int
 
 
 def run_agent(endpoint: str, model_id: str, run_id: str, workers: int, *,
-              progress=lambda tracker, step, done, total: None, cancelled=lambda: False, suite: Path | None = None) -> dict:
+              progress=lambda tracker, step, done, total: None, cancelled=lambda: False, suite: Path | None = None,
+              engine: str = "") -> dict:
     from .eta import Eta
 
     suite = suite or SUITE
@@ -521,9 +557,11 @@ def run_agent(endpoint: str, model_id: str, run_id: str, workers: int, *,
     runs.mkdir(mode=0o700, parents=True, exist_ok=True)
     out = runs / f"{run_id}.jsonl"
     weights, own = expected_seconds(suite, model_id, items, runs)
-    tracker = Eta(weights, workers, own_history=own)
-    progress(tracker, "agent tasks", 0, len(items))
-    t0, done, over = time.monotonic(), 0, threading.Event()
+    kept = _resume(runs, run_id, f"{model_id} {form_hash(suite, ('agent',))} {engine}")
+    have = {r["id"] for r in kept}
+    tracker = Eta([w for w, r in zip(weights, items) if r["id"] not in have], workers, own_history=own)
+    progress(tracker, "agent tasks", len(kept), len(items))
+    t0, done, over = time.monotonic() - sum(r["wall_s"] for r in kept) / workers, len(kept), threading.Event()
     child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "_agent", str(suite), endpoint, model_id,
                               str(out), str(workers)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -558,6 +596,7 @@ def run_agent(endpoint: str, model_id: str, run_id: str, workers: int, *,
     if rc or lost or len(eps) != len(items):
         why = f"{lost[0]['id']}: {lost[0]['why']}" if lost else "".join(err)[-300:]
         raise RuntimeError(f"{len(items) - len(eps) + len(lost)} agent tasks broke off, no agent score stored; {why}")
+    out.with_suffix(".part").unlink(missing_ok=True)
     res = summarize(eps, {e["id"]: e for e in eps})
     fams: dict[str, dict] = {}
     for e in eps:

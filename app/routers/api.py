@@ -1209,6 +1209,41 @@ def npu_test_status():
 # ── Parallel slots ────────────────────────────────────────────────────
 
 
+@router.post("/nightly")
+def nightly_set(
+    request: Request,
+    enabled: str = Form("0"),
+    start: str = Form(...),
+    end: str = Form(...),
+    timezone: str = Form("UTC"),
+    idle_minutes: int = Form(15),
+    iq: str = Form("0"),
+    speed: str = Form("0"),
+    changed: str = Form("0"),
+    test: list[str] = Form(default=[]),
+):
+    """Night tests (Options). `test` lists the models to keep tested; the others are skipped."""
+    from .. import nightly
+
+    def on(v: str) -> bool:
+        return v in ("1", "on", "true")
+    skip = [m for m in nightly.overview()["models"] if m not in test]
+    try:
+        s = nightly.set_settings(enabled=on(enabled), start=start, end=end, timezone=timezone, idle_minutes=idle_minutes,
+                                 iq=on(iq), speed=on(speed), changed=on(changed), skip=skip)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    return JSONResponse(s)
+
+
+@router.get("/nightly")
+def nightly_get():
+    from .. import nightly
+    return JSONResponse(nightly.overview())
+
+
 @router.post("/iq-parallel")
 def iq_parallel_set(request: Request, enabled: str = Form("0")):
     from ..config import set_iq_parallel

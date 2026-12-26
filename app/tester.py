@@ -4,6 +4,7 @@ One job runs per graphics card: an IQ or agent test on the discrete card may run
 beside one on the integrated GPU. Everything that measures speed runs alone."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ _running: dict[str, dict] = {}      # job_id -> job with a live worker thread
 _registry_lock = threading.Lock()
 # Tests whose result does not depend on what the other card is doing.
 SHAREABLE = ("iq3", "agent3")
+FINISHED = ("done", "error", "cancelled", "diff", "paused")
 
 
 def _now() -> str:
@@ -1418,12 +1420,12 @@ def _process_job(job: dict) -> None:
         log.exception("test failed for %s", model_id)
         with _lock:
             _cancelled.discard(job.get("job_id", ""))
-            if job["status"] != "cancelled" and job.get("shared") and not job.get("alone"):
+            if job["status"] not in FINISHED and job.get("shared") and not job.get("alone"):
                 # Memory is common to both cards, so the neighbour may be the cause.
                 job.update(status="queued", alone=True, shared=False, loaded=False, started_at=None,
                            progress=None, note=f"repeating alone after: {exc}"[:300])
                 _queue.insert(0, job)
-            elif job["status"] != "cancelled":
+            elif job["status"] not in FINISHED:
                 job["status"] = "error"
                 job["error"] = str(exc)
                 job["finished_at"] = _now()
@@ -1467,14 +1469,43 @@ def _run_iq3(job: dict, part: str) -> dict:
         if first:
             _ensure_worker()            # the other card may have waited for this model to load
 
+    workers = max(1, get_parallel_slots()) if get_iq_parallel() else 1
+    sig = engine_sig(model_id)
     try:
         res = (iq3.run if part == "iq3" else iq3.run_agent)(
                       settings.swap_endpoint, model_id, runlog.make_run_id(model_id, job_id),
-                      max(1, get_parallel_slots()) if get_iq_parallel() else 1,
-                      progress=progress, cancelled=lambda: job_id in _cancelled)
+                      min(workers, _sessions(model_id) or workers),
+                      progress=progress, cancelled=lambda: job_id in _cancelled, engine=sig)
     except iq3.Stopped:
         raise SwapctlError("cancelled") from None
-    return {**res, "tested_at": _now()}
+    return {**res, "tested_at": _now(), "engine": sig}
+
+
+def _cmd(model_id: str) -> str:
+    from . import swap_config
+
+    try:
+        return str((swap_config.all_models().get(model_id) or {}).get("cmd") or "")
+    except Exception:
+        return ""
+
+
+def _sessions(model_id: str) -> int:
+    """Requests the server answers at once, 0 if its command does not say. More would only wait in its queue."""
+    m = re.search(r"\s(?:--sessions|--parallel|-np)[ =](\d+)", _cmd(model_id))
+    return int(m[1]) if m else 0
+
+
+def cmd_sig(cmd: str) -> str:
+    """Identity of an engine and its settings; ports, names and cache places do not change an answer."""
+    cmd = re.sub(r"\s--?(?:port|host|alias|served-model-name|cache-disk\S*)[ =]\S+", "", " ".join(cmd.replace("\\\n", " ").split()))
+    cmd = re.sub(r"\S+-ram-gate \d+ ", "", cmd)                    # start-up check, not part of the engine
+    cmd = re.sub(r"\S*/([^/\s]+\.(?:gguf|safetensors))", r"\1", cmd)   # a moved file is the same file
+    return hashlib.sha256(cmd.encode()).hexdigest()[:16]
+
+
+def engine_sig(model_id: str) -> str:
+    return cmd_sig(_cmd(model_id))
 
 
 def _with_eta(job: dict) -> dict:
@@ -1486,7 +1517,7 @@ def _with_eta(job: dict) -> dict:
     return job
 
 
-def _placement(model_id: str) -> tuple[str, float]:
+def placement(model_id: str) -> tuple[str, float]:
     """(card, size in GB) of a model; card is "igpu", "dgpu" or "both"."""
     from . import registry, swap_config
 
@@ -1674,6 +1705,7 @@ def enqueue(
     stop_on_diff: bool = False,
     profile: bool = False,
     preset: str = "",
+    night: bool = False,
 ) -> str:
     if test_type == "speed":
         from . import speedtest
@@ -1687,11 +1719,12 @@ def enqueue(
             raise SwapctlError("reference_run is only supported for intelligence runs")
         _validate_reference(model_id, reference_run, only_failed)
     job_id = uuid.uuid4().hex[:12]
-    device, size_gb = _placement(model_id)
+    device, size_gb = placement(model_id)
     job = {
         "job_id": job_id,
         "model_id": model_id,
         "device": device,
+        "night": night,
         "size_gb": round(size_gb, 1),
         "test_type": test_type,
         "backend": backend,
@@ -1799,6 +1832,37 @@ def cancel_job(job_id: str) -> bool:
     return False
 
 
+def active_jobs() -> tuple[list[dict], list[dict]]:
+    """(night jobs, other jobs) that run or wait."""
+    with _lock:
+        act = [dict(j) for j in _jobs.values() if "child_jobs" not in j and j.get("status") in ("running", "queued")]
+    return [j for j in act if j.get("night")], [j for j in act if not j.get("night")]
+
+
+def take_finished_night_jobs() -> list[dict]:
+    """Night jobs that ended since the last call."""
+    with _lock:
+        out = [j for jid, j in _jobs.items() if j.get("night") and j.get("status") in FINISHED
+               and jid not in _running and not j.get("reported")]
+        for j in out:
+            j["reported"] = True
+        return [dict(j) for j in out]
+
+
+def pause_job(job_id: str, why: str) -> None:
+    """Break a job off for somebody else; the next test of this model goes on from the saved answers."""
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None or job.get("status") not in ("running", "queued"):
+            return
+        if job in _queue:
+            _queue.remove(job)
+        else:
+            _cancelled.add(job_id)
+        job.update(status="paused", note=f"paused: {why}", finished_at=_now())
+    _ensure_worker()
+
+
 def cancel_all() -> int:
     with _lock:
         count = 0
@@ -1813,14 +1877,14 @@ def cancel_all() -> int:
                 job["status"] = "cancelled"
                 job["finished_at"] = _now()
                 count += 1
-            elif "child_jobs" in job and job.get("status") not in ("done", "error", "cancelled", "diff"):
+            elif "child_jobs" in job and job.get("status") not in FINISHED:
                 job["status"] = "cancelled"
         return count
 
 
 def clear_finished() -> int:
     with _lock:
-        to_remove = [jid for jid, j in _jobs.items() if j.get("status") in ("done", "error", "cancelled", "diff")]
+        to_remove = [jid for jid, j in _jobs.items() if j.get("status") in FINISHED]
         for jid in to_remove:
             del _jobs[jid]
         return len(to_remove)

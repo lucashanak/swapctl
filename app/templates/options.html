@@ -58,6 +58,63 @@
     </div>
   </div>
 
+  {# ── Night tests ── #}
+  <div class="bg-slate-800 rounded-lg shadow border border-slate-700 p-4 sm:p-6 mb-4">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="text-sm sm:text-base font-semibold">Night tests</h2>
+      <span class="text-[10px] text-slate-500">{{ night.status }}</span>
+    </div>
+    <p class="text-xs text-slate-400 mb-4">
+      Runs missing IQ, agent and speed tests at night while nobody uses the machine. A test steps aside when
+      somebody needs its card and later goes on from the saved answers.
+    </p>
+    <form hx-post="{{ root_path }}/api/nightly" hx-swap="none" class="space-y-3">
+      <label class="flex items-center gap-3 cursor-pointer">
+        <input type="checkbox" name="enabled" value="1" {% if night.enabled %}checked{% endif %} class="w-4 h-4 rounded accent-emerald-500">
+        <span class="text-sm">Test at night</span>
+      </label>
+      <div class="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+        <span>From</span>
+        <input type="time" name="start" value="{{ night.start }}" required aria-label="Start" class="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200">
+        <span>to</span>
+        <input type="time" name="end" value="{{ night.end }}" required aria-label="End" class="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200">
+        <input type="text" name="timezone" value="{{ night.timezone }}" required aria-label="Time zone" class="w-36 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200">
+      </div>
+      <label class="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+        <span>Start after</span>
+        <input type="number" name="idle_minutes" min="1" max="240" value="{{ night.idle_minutes }}" class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200">
+        <span>minutes without requests</span>
+      </label>
+      <div class="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+        {% for k, label in [('iq', 'IQ and agent'), ('speed', 'Speed'), ('changed', 'Repeat speed after an engine or settings change')] %}
+        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" name="{{ k }}" value="1" {% if night[k] %}checked{% endif %} class="w-4 h-4 rounded accent-emerald-500">{{ label }}</label>
+        {% endfor %}
+      </div>
+      <details>
+        <summary class="text-xs text-slate-400 cursor-pointer">Models ({{ night.models | length - night.skip | select('in', night.models) | list | length }} of {{ night.models | length }})</summary>
+        <div class="mt-2 grid sm:grid-cols-2 gap-1.5 text-xs font-mono">
+          {% for m in night.models %}
+          <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" name="test" value="{{ m }}" {% if m not in night.skip %}checked{% endif %} class="w-4 h-4 rounded accent-emerald-500"><span class="break-all">{{ m }}</span></label>
+          {% endfor %}
+        </div>
+      </details>
+      <button type="submit" class="px-3 py-1.5 text-xs rounded bg-emerald-700 hover:bg-emerald-600 text-white">Save</button>
+    </form>
+    <div class="mt-4 pt-4 border-t border-slate-700 text-xs">
+      <div class="text-[10px] uppercase text-slate-500 mb-1">Missing ({{ night.todo | length }})</div>
+      <div class="font-mono text-slate-300">{% for m, k in night.todo %}{{ m }} <span class="text-slate-500">{{ k }}</span>{% if not loop.last %}, {% endif %}{% else %}nothing{% endfor %}</div>
+      {% if night.given_up %}<div class="mt-2 text-rose-300">Given up after two failures: {{ night.given_up | join(', ') }}</div>{% endif %}
+      {% if night.log %}
+      <div class="text-[10px] uppercase text-slate-500 mt-3 mb-1">Last night tests</div>
+      <ul class="font-mono space-y-0.5">
+        {% for r in night.log %}
+        <li class="{% if r.status == 'done' %}text-emerald-300{% elif r.status == 'error' %}text-rose-300{% else %}text-slate-400{% endif %}">{{ r.ts[5:16] | replace('T', ' ') }} UTC · {{ r.model_id }} · {{ r.test }} · {{ r.what or r.status }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </div>
+
   {# ── Auto-update ── #}
   <div class="bg-slate-800 rounded-lg shadow border border-slate-700 p-4 sm:p-6 mb-4">
     <div class="flex items-center justify-between mb-3">

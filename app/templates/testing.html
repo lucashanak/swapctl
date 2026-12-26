@@ -1162,9 +1162,12 @@ function memSlots(url) {
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-900 text-amber-200" title="first difference at {{ (j.compare.first_diff or {}).id }}">diff</span>
             {% elif j.status == 'cancelled' %}
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-500">cancelled</span>
+            {% elif j.status == 'paused' %}
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-400" title="{{ j.note }}">paused</span>
             {% else %}
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">queued</span>
             {% endif %}
+            {% if j.night %}<span class="text-[10px] text-slate-400">night</span>{% endif %}
             {% if j.note and j.status in ('queued', 'running') %}<span class="text-[10px] text-amber-300" title="{{ j.note }}">repeat</span>{% endif %}
           </td>
           <td class="px-2 py-1.5 text-slate-300">

@@ -17,7 +17,7 @@ def lab(monkeypatch):
         monkeypatch.setattr(tester, n, {})
     monkeypatch.setattr(tester, "_queue", [])
     monkeypatch.setattr(tester, "_cancelled", set())
-    monkeypatch.setattr(tester, "_placement", lambda m: CARDS[m])
+    monkeypatch.setattr(tester, "placement", lambda m: CARDS[m])
     monkeypatch.setattr("app.iq3.available", lambda *a: True)
     monkeypatch.setattr("app.iq3.agent_available", lambda *a: False)
     monkeypatch.setattr("app.speedtest.plan", lambda p: None)

@@ -799,7 +799,7 @@ def api_keys_page(request: Request) -> HTMLResponse:
 
 @router.get("/options", response_class=HTMLResponse)
 def options_page(request: Request) -> HTMLResponse:
-    from .. import auto_update, registry
+    from .. import auto_update, nightly, registry
     from ..config import get_parallel_slots, get_iq_parallel, get_judge_model
     settings_data = auto_update.get_settings()
     models_with_repo = [r for r in registry.list_all() if r.repo_id]
@@ -810,6 +810,7 @@ def options_page(request: Request) -> HTMLResponse:
         {
             "active_tab": "options",
             "auto_update": settings_data,
+            "night": nightly.overview(),
             "models_with_repo_count": len(models_with_repo),
             "parallel_slots": get_parallel_slots(),
             "iq_parallel": get_iq_parallel(),

@@ -70,6 +70,11 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         log.warning("auto-resume skipped: %s", exc)
     try:
+        from . import nightly
+        nightly.start()
+    except Exception as exc:
+        log.warning("night tests failed to start: %s", exc)
+    try:
         from . import auto_update
         auto_update.start_scheduler()
     except Exception as exc:
