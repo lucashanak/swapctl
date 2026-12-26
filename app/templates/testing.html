@@ -607,9 +607,18 @@ function memSlots(url) {
               <input type="checkbox" name="test_type" value="intelligence" class="accent-violet-500" checked>
               <div>
                 <div class="text-sm text-slate-200">IQ</div>
-                <div class="text-[10px] text-slate-500">56 questions</div>
+                <div class="text-[10px] text-slate-500">149 questions</div>
               </div>
             </label>
+            {% if iq3_available %}
+            <label class="flex items-center gap-2 px-3 py-2 rounded bg-slate-900 border border-slate-700 cursor-pointer hover:border-slate-500 has-[:checked]:border-teal-600 has-[:checked]:bg-teal-900/20">
+              <input type="checkbox" name="test_type" value="iq3" class="accent-teal-500">
+              <div>
+                <div class="text-sm text-slate-200">IQ v3</div>
+                <div class="text-[10px] text-slate-500">117 harder questions</div>
+              </div>
+            </label>
+            {% endif %}
             <label class="flex items-center gap-2 px-3 py-2 rounded bg-slate-900 border border-slate-700 cursor-pointer hover:border-slate-500 has-[:checked]:border-indigo-600 has-[:checked]:bg-indigo-900/20">
               <input type="checkbox" name="test_type" value="speed" class="accent-indigo-500">
               <div>
@@ -805,6 +814,10 @@ function memSlots(url) {
             {% if m.intelligence and m.intelligence.details %}
             <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"intelligence","only_failed":"true"}' hx-swap="none"
                     class="px-1.5 py-1 sm:py-0.5 rounded bg-fuchsia-900 hover:bg-fuchsia-800 text-fuchsia-200 min-h-[28px] sm:min-h-0" title="Re-run only previously failed questions">IQ↻</button>
+            {% endif %}
+            {% if iq3_available %}
+            <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"iq3"}' hx-swap="none"
+                    class="px-1.5 py-1 sm:py-0.5 rounded bg-teal-900 hover:bg-teal-800 text-teal-200 min-h-[28px] sm:min-h-0" title="IQ v3: 117 harder questions, graded by a program, no judge">IQ3</button>
             {% endif %}
             <button hx-post="{{ root_path }}/api/test/run/{{ m.model_id }}" hx-vals='{"test_type":"speed","preset":"quick"}' hx-swap="none"
                     class="px-1.5 py-1 sm:py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 text-indigo-200 min-h-[28px] sm:min-h-0" title="Quick speed test (~3-5 min): C1 decode, C8, 31K prefill">Spd</button>
@@ -1156,11 +1169,11 @@ function memSlots(url) {
           <td class="px-2 py-1.5 text-slate-300">
             {% if j.status == 'done' and j.result %}
               {% if j.test_type == 'speed' %}{{ (j.result.headline or {}).c1_decode }} t/s C1{% if (j.result.headline or {}).conc_agg_decode %} · {{ j.result.headline.conc_agg_decode }} t/s C{{ j.result.headline.conc_level }}{% endif %}{% endif %}
-              {% if j.test_type == 'intelligence' %}{{ j.result.score }}%{% endif %}
+              {% if j.test_type in ('intelligence', 'iq3') %}{{ j.result.score }}%{% endif %}
             {% elif j.status == 'running' and j.progress %}
               <div class="flex items-center gap-2 flex-wrap">
                 <div class="w-24 h-1.5 bg-slate-700 rounded overflow-hidden">
-                  <div class="h-full bg-indigo-500" style="width: {{ j.progress.percent }}%"></div>
+                  <div class="h-full bg-indigo-500" style="width: {{ j.progress.percent or 0 }}%"></div>
                 </div>
                 <span class="text-[10px] text-slate-400">
                   {% if j.progress.step %}{{ j.progress.step }} · {% endif %}{{ j.progress.current }}/{{ j.progress.total }}
@@ -1244,6 +1257,52 @@ function sortTestTable() {
   };
 }
 </script>
+
+{% if iq3_board %}
+{% set iq3_cats = ["reasoning", "code", "repair", "longctx", "format", "czech"] %}
+<div id="iq3-board" class="mt-4 sm:mt-6 bg-slate-800 rounded-lg shadow overflow-x-auto">
+  <div class="px-3 py-2 text-sm text-slate-200">IQ v3
+    <span class="text-xs text-slate-400">117 questions, graded by a program. "vs best" compares the same questions: below 0.05 the difference is real, otherwise it can be chance.</span>
+  </div>
+  <table class="w-full min-w-max text-xs">
+    <thead class="text-left text-slate-400 text-[10px] uppercase bg-slate-900/50">
+      <tr>
+        <th class="px-2 py-2">Model</th>
+        <th class="px-2 py-2 text-center">Score</th>
+        <th class="px-2 py-2 text-center" title="95 % interval of the score">Range</th>
+        <th class="px-2 py-2 text-center" title="Exact McNemar test against the best model">vs best</th>
+        {% for c in iq3_cats %}<th class="px-2 py-2 text-center">{{ c }}</th>{% endfor %}
+        <th class="px-2 py-2 text-center" title="Average tokens per answer, thinking included">Tokens</th>
+        <th class="px-2 py-2 text-center" title="Answers cut off at 16,384 tokens; they count as failed">Cut off</th>
+        <th class="px-2 py-2 text-center">Time</th>
+        <th class="px-2 py-2 text-center">Tested</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-700/50">
+      {% for r in iq3_board %}
+      <tr>
+        <td class="px-2 py-1.5 font-mono whitespace-nowrap">{{ r.model_id }}</td>
+        <td class="px-2 py-1.5 text-center font-mono font-semibold text-slate-100" title="{{ r.passed }}/{{ r.total }}">{{ r.score }}%</td>
+        <td class="px-2 py-1.5 text-center font-mono text-slate-400">{{ r.lo | round | int }}–{{ r.hi | round | int }}</td>
+        <td class="px-2 py-1.5 text-center font-mono">
+          {% if r.is_best %}<span class="text-emerald-400">best</span>
+          {% elif not r.comparable %}<span class="text-slate-500" title="Tested on an older set of questions">other set</span>
+          {% else %}<span class="{{ 'text-rose-400' if r.p < 0.05 else 'text-slate-400' }}" title="only the best passed {{ r.best_only }}, only this one passed {{ r.own_only }}">{% if r.p < 0.001 %}worse, p&lt;0.001{% elif r.p < 0.05 %}worse, p={{ '%.3f' % r.p }}{% else %}not proven, p={{ '%.2f' % r.p }}{% endif %}</span>{% endif %}
+        </td>
+        {% for c in iq3_cats %}
+        {% set v = r.categories.get(c) %}
+        <td class="px-2 py-1.5 text-center font-mono text-slate-300">{% if v %}<span title="{{ v.score }} %">{{ v.passed }}/{{ v.total }}</span>{% else %}—{% endif %}</td>
+        {% endfor %}
+        <td class="px-2 py-1.5 text-center font-mono text-slate-400">{{ r.avg_tokens }}</td>
+        <td class="px-2 py-1.5 text-center font-mono text-slate-400">{{ r.unfinished }}</td>
+        <td class="px-2 py-1.5 text-center font-mono text-slate-400">{{ r.duration // 60 }}m {{ r.duration % 60 }}s</td>
+        <td class="px-2 py-1.5 text-center font-mono text-slate-500">{{ (r.tested_at or '')[:10] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
 
 {% set tested_models = models | selectattr('intelligence') | list %}
 {% if tested_models %}

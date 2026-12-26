@@ -29,6 +29,9 @@ _lock = threading.Lock()
 _jobs: dict[str, dict] = {}
 _queue: list[dict] = []
 _cancelled: set[str] = set()
+# job_id -> eta.Eta of the running test; read on every status request, so the
+# time left moves between two answers.
+_trackers: dict = {}
 _worker_thread: threading.Thread | None = None
 
 
@@ -760,6 +763,10 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
                               None if only_failed else qset)
         comparer = runlog.Comparer(ref_id, ref, stop_on_diff=stop_on_diff)
 
+    if job_id:
+        with _lock:
+            if job_id in _jobs:
+                _jobs[job_id]["progress"] = {"step": "loading model", "current": 0, "total": len(questions)}
     _chat(endpoint, model_id, "Say OK", 5, enable_thinking=thinking)
     run_id = runlog.make_run_id(model_id, job_id)
     writer = runlog.RunWriter(run_id, {
@@ -853,11 +860,25 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
     else:
         units = [([i], [q]) for i, q in enumerate(questions)]
 
-    def _run_unit(qs: list[dict]) -> list[tuple[dict, str, float, int, str | None]]:
-        return _answer_batch(qs) if len(qs) > 1 else [_answer_one(qs[0])]
+    from . import eta as _eta
+    q_weights, own_history = _eta.history_weights(runlog.RUNS_DIR, model_id, [q["id"] for q in questions])
+    tracker = _eta.Eta([sum(q_weights[i] for i in idxs) for idxs, _ in units], workers,
+                       own_history=own_history)
+    if job_id:
+        with _lock:
+            _trackers[job_id] = tracker
+            if job_id in _jobs:
+                _jobs[job_id]["progress"] = {"step": "answering", "current": 0, "total": total_q}
+
+    def _run_unit(n: int, qs: list[dict]) -> list[tuple[dict, str, float, int, str | None]]:
+        tracker.begin(n)
+        try:
+            return _answer_batch(qs) if len(qs) > 1 else [_answer_one(qs[0])]
+        finally:
+            tracker.end(n)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_run_unit, qs): idxs for idxs, qs in units}
+        futures = {pool.submit(_run_unit, n, qs): idxs for n, (idxs, qs) in enumerate(units)}
         for fut in as_completed(futures):
             if job_id and job_id in _cancelled:
                 for f in futures:
@@ -898,9 +919,6 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
                 info["run_id"] = run_id
                 raise runlog.RunDiff(info)
             if job_id:
-                elapsed = time.time() - t_start
-                avg_per_q = elapsed / completed if completed > 0 else 0
-                eta = round(avg_per_q * (total_q - completed) / workers) if avg_per_q else 0
                 avg_tg = round(sum(tg_speeds) / len(tg_speeds), 1) if tg_speeds else 0
                 with _lock:
                     j = _jobs.get(job_id)
@@ -909,9 +927,7 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
                             "step": "answering",
                             "current": completed,
                             "total": total_q,
-                            "percent": round(completed / total_q * 100, 1),
                             "tg_speed": avg_tg,
-                            "eta_sec": eta,
                         }
 
     responses: list[tuple[dict, str, int, str | None]] = [
@@ -1008,6 +1024,9 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
 
         n_failed = len(failed_indices)
         judged_count = n_failed
+        t_judge = time.time()
+        with _lock:
+            _trackers.pop(job_id, None)
         for ji, i in enumerate(failed_indices):
             if job_id and job_id in _cancelled:
                 raise SwapctlError("cancelled")
@@ -1015,7 +1034,10 @@ def _iq_body(model_id: str, job_id: str, only_failed: bool, reference_run: str,
                 with _lock:
                     j = _jobs.get(job_id)
                     if j is not None:
-                        j["progress"] = {"step": "judging", "current": ji, "total": n_failed, "percent": round(ji / n_failed * 100, 1)}
+                        j["progress"] = {
+                            "step": "judging", "current": ji, "total": n_failed,
+                            "percent": round(ji / n_failed * 100, 1),
+                            "eta_sec": round((time.time() - t_judge) / ji * (n_failed - ji)) if ji else None}
             q, content, _, _ = responses[i]
             verdict = _llm_judge(endpoint, q, content, under_test=model_id, judge=judge_used)
             details[i]["judge"] = "pass" if verdict else "fail"
@@ -1311,6 +1333,8 @@ def _update_registry(model_id: str, test_type: str, result: dict, backend: str |
 
     if test_type == "agentic":
         tr["agentic"] = result
+    elif test_type == "iq3":
+        tr["iq3"] = result
     elif test_type == "intelligence":
         tr["intelligence"] = result
 
@@ -1335,6 +1359,9 @@ def _process_job(job: dict) -> None:
         elif test_type == "agentic":
             result = _run_agentic_test(model_id, job_id=job.get("job_id", ""))
             _update_registry(model_id, "agentic", result)
+        elif test_type == "iq3":
+            result = _run_iq3(job)
+            _update_registry(model_id, "iq3", result)
         elif test_type == "intelligence":
             result = _run_intelligence_test(
                 model_id, job_id=job.get("job_id", ""), only_failed=job.get("only_failed", False),
@@ -1373,6 +1400,9 @@ def _process_job(job: dict) -> None:
                 job["status"] = "error"
                 job["error"] = str(exc)
                 job["finished_at"] = _now()
+    finally:
+        with _lock:
+            _trackers.pop(job.get("job_id", ""), None)
 
 
 def _run_speed(job: dict) -> dict:
@@ -1390,6 +1420,37 @@ def _run_speed(job: dict) -> dict:
                            cancelled=lambda: job_id in _cancelled)
     result["_run_id"] = runlog.make_run_id(model_id, job_id)
     return result
+
+
+def _run_iq3(job: dict) -> dict:
+    """IQ v3 (app.iq3): the questions are private to the node, the grading needs no judge."""
+    from . import iq3
+    from .config import get_iq_parallel, get_parallel_slots
+
+    job_id, model_id = job["job_id"], job["model_id"]
+
+    def progress(tracker, step: str, done: int, total: int) -> None:
+        with _lock:
+            if tracker is not None:
+                _trackers[job_id] = tracker
+            job["progress"] = {"step": step, "current": done, "total": total}
+
+    try:
+        res = iq3.run(settings.swap_endpoint, model_id, runlog.make_run_id(model_id, job_id),
+                      max(1, get_parallel_slots()) if get_iq_parallel() else 1,
+                      progress=progress, cancelled=lambda: job_id in _cancelled)
+    except iq3.Stopped:
+        raise SwapctlError("cancelled") from None
+    return {**res, "tested_at": _now()}
+
+
+def _with_eta(job: dict) -> dict:
+    """The job as shown: percent and time left computed now. Call with _lock held."""
+    job = dict(job)
+    tracker = _trackers.get(job.get("job_id", ""))
+    if tracker is not None and job.get("status") == "running" and isinstance(job.get("progress"), dict):
+        job["progress"] = {**job["progress"], **tracker.snapshot()}
+    return job
 
 
 def _worker_loop() -> None:
@@ -1529,6 +1590,10 @@ def enqueue(
     if test_type == "speed":
         from . import speedtest
         speedtest.plan(preset or "quick")  # unknown preset -> SwapctlError now, not in the worker
+    if test_type == "iq3":
+        from . import iq3
+        if not iq3.available():
+            raise SwapctlError(f"the IQ v3 questions are not installed in {iq3.SUITE}")
     if reference_run:
         if test_type != "intelligence":
             raise SwapctlError("reference_run is only supported for intelligence runs")
@@ -1590,7 +1655,7 @@ def get_status(job_id: str) -> dict | None:
         job = _jobs.get(job_id)
         if job is None:
             return None
-        job = dict(job)
+        job = _with_eta(job)
     if "child_jobs" in job:
         children = [get_status(jid) for jid in job["child_jobs"]]
         done = sum(1 for c in children if c and c.get("status") in ("done", "error", "diff"))
@@ -1604,7 +1669,7 @@ def get_status(job_id: str) -> dict | None:
 
 def list_jobs() -> list[dict]:
     with _lock:
-        return [dict(j) for j in _jobs.values() if "batch_id" not in j]
+        return [_with_eta(j) for j in _jobs.values() if "batch_id" not in j]
 
 
 def queue_length() -> int:

@@ -563,6 +563,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
             "intelligence": iq,
             "iq_duration": iq_dur,
             "agentic": tr.get("agentic"),
+            "iq3": tr.get("iq3"),
         })
 
     snap_vram = snap.get("vram") or {}
@@ -590,6 +591,8 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
     iq_categories = ["math", "reasoning", "code", "coding", "knowledge",
                       "czech", "instruction", "summarization", "structured", "sysadmin"]
     draft_candidates = _list_draft_candidates()
+    from .. import iq3
+    iq3_board = iq3.board({m["model_id"]: m["iq3"] for m in models if m.get("iq3")})
 
     from .. import npu as npu_mod
     npu_installed = []
@@ -624,6 +627,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         "testing.html",
         {"models": models, "jobs": jobs, "queue_len": tester.queue_length(),
          "active_tab": "models", "iq_categories": iq_categories,
+         "iq3_board": iq3_board, "iq3_available": iq3.available(),
          "draft_candidates": draft_candidates,
          "npu_models": npu_installed, "npu_testing": npu_testing,
          "status": status, "power": power_state,

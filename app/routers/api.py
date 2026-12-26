@@ -736,7 +736,7 @@ def test_run(
     profile: bool = Form(False),
     preset: str = Form("quick"),
 ):
-    """Queue a test. test_type: intelligence | agentic | speed (preset quick or full)."""
+    """Queue a test. test_type: intelligence | iq3 | agentic | speed (preset quick or full)."""
     from .. import tester
 
     try:
@@ -758,6 +758,11 @@ def test_run(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elif test_type == "agentic":
         job_id = tester.enqueue(model_id, "agentic")
+    elif test_type == "iq3":
+        try:
+            job_id = tester.enqueue(model_id, "iq3")
+        except SwapctlError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         raise HTTPException(status_code=400, detail=f"unknown test_type: {test_type!r}")
 
@@ -772,11 +777,12 @@ def test_batch(
     test_type: list[str] = Form(default=["intelligence"]),
     scope: str = Form("all"),
 ):
-    from .. import registry, speedtest, tester
+    from .. import iq3, registry, speedtest, tester
 
     types = set(test_type)
     do_iq = "intelligence" in types
     do_speed = "speed" in types
+    do_iq3 = "iq3" in types and iq3.available()
 
     # Same threshold as testing.html — small models are UI-hidden by default,
     # so don't auto-enqueue them in batch runs.
@@ -792,6 +798,9 @@ def test_batch(
             if scope != "missing" or not tr.get("intelligence"):
                 tester.enqueue(r.model_id, "intelligence")
                 queued += 1
+        if do_iq3 and (scope != "missing" or not tr.get("iq3")):
+            tester.enqueue(r.model_id, "iq3")
+            queued += 1
         if do_speed:
             if scope != "missing" or not speedtest.latest(r):
                 tester.enqueue(r.model_id, "speed", preset="quick")
