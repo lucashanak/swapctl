@@ -75,8 +75,10 @@ function sortTable() {
     },
     init() {
       this._apply();
-      document.body.addEventListener('htmx:afterSwap', () => this.$nextTick(() => this._apply()));
-    }
+      this._onSwap = () => this.$nextTick(() => this._apply());
+      document.body.addEventListener('htmx:afterSwap', this._onSwap);
+    },
+    destroy() { document.body.removeEventListener('htmx:afterSwap', this._onSwap); }
   };
 }
 </script>

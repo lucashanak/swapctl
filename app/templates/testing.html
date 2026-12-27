@@ -2,7 +2,7 @@
 {% block title %}Models - swapctl{% endblock %}
 {% block main_class %}max-w-none w-full{% endblock %}
 {% block content %}
-<div hx-get="{{ root_path }}/testing" hx-trigger="every 10s" hx-select="#status-panels" hx-target="#status-panels" hx-swap="outerHTML"></div>
+<div hx-get="{{ root_path }}/testing" hx-trigger="every 10s [!document.hidden]" hx-select="#status-panels" hx-target="#status-panels" hx-swap="outerHTML"></div>
 
 <div id="status-panels" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-4 mb-4 sm:mb-6">
   <div class="bg-slate-800 rounded-lg shadow p-3 sm:p-4">
@@ -268,7 +268,7 @@ function memSlots(url) {
         .then(r => r.json()).then(j => { this.track(j); this.d = window.__memSlots = j; }).catch(() => {});
       load();
       // stop polling once the node is gone (page swapped out)
-      const t = setInterval(() => { this.$el.isConnected ? load() : clearInterval(t); }, 2000);
+      const t = setInterval(() => { if (!this.$el.isConnected) clearInterval(t); else if (!document.hidden) load(); }, 2000);
     },
     // Throughput from counter deltas between polls: per model from /metrics,
     // per stream (slot) from its decoded-token count.
@@ -645,16 +645,16 @@ function memSlots(url) {
   </div>
 </div>
 
-{% if queue_len > 0 or jobs %}
-<div class="mb-4 px-4 py-2 rounded bg-indigo-900/50 border border-indigo-700 text-indigo-200 text-sm"
-     hx-get="{{ root_path }}/testing" hx-trigger="every 5s" hx-select="#testing-live" hx-target="#testing-live" hx-swap="outerHTML">
+<div id="testing-banner"
+     {% if queue_len > 0 or jobs %}class="mb-4 px-4 py-2 rounded bg-indigo-900/50 border border-indigo-700 text-indigo-200 text-sm"{% endif %}
+     hx-get="{{ root_path }}/testing" hx-trigger="every {{ '5s' if queue_len > 0 else '60s' }} [!document.hidden]"
+     hx-select="#testing-live" hx-select-oob="#testing-banner" hx-target="#testing-live" hx-swap="outerHTML">
   {% if queue_len > 0 %}
     Testing in progress… {{ queue_len }} job(s) in queue
-  {% else %}
+  {% elif jobs %}
     All tests finished.
   {% endif %}
 </div>
-{% endif %}
 <div id="testing-live">
 
 <div class="bg-slate-800 rounded-lg shadow overflow-x-auto" id="test-table"
@@ -1266,7 +1266,11 @@ function sortTestTable() {
     },
     init() {
       this._apply();
-      document.body.addEventListener('htmx:afterSwap', () => this.$nextTick(() => this._apply()));
+      this._onSwap = (e) => { if (this.$el.contains(e.detail.target)) this.$nextTick(() => this._apply()); };
+      document.body.addEventListener('htmx:afterSwap', this._onSwap);
+    },
+    destroy() {  // without this every refresh keeps the replaced table alive and sorts it again
+      document.body.removeEventListener('htmx:afterSwap', this._onSwap);
     }
   };
 }

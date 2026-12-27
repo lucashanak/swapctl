@@ -513,3 +513,10 @@ def test_a_loaded_split_makes_room_for_a_discrete_card_model(monkeypatch):
     monkeypatch.setattr(speedtest, "_unload", lambda base, m: asked.append(m) or True)
     assert speedtest.free_discrete_card("dg") == ["split"] and asked == ["split"]
     assert speedtest.free_discrete_card("ig") == [] and speedtest.free_discrete_card("split") == []
+
+
+def test_a_replaced_model_table_lets_go_of_its_listener():
+    from pathlib import Path
+    for page in ("testing", "installed"):
+        src = (Path(__file__).parents[1] / f"app/templates/{page}.html").read_text()
+        assert src.count(".addEventListener('htmx:afterSwap'") == src.count(".removeEventListener('htmx:afterSwap'") == 1
