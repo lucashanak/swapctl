@@ -176,6 +176,7 @@ class Chooser:
     def __init__(self) -> None:
         from . import pool
         self.pool = pool.Pool()
+        self.cold: set[str] = set()      # pool models whose last request had to load them
         self.per_model: dict[str, int] = {}
         self.draining = 0.0
         self.current = ""
@@ -265,6 +266,7 @@ class Chooser:
             m, why = self.pool.choose(cid, tokens, quiet or free[:1], up, now)
             self.make_room(m)
             self.pool.start(cid, m, tokens, now)
+            self.cold = {x for x in self.cold if x != m} | ({m} - up)
             self.active += 1
             self.per_model[m] = self.per_model.get(m, 0) + 1
             self.save(m, {"pool": why})
@@ -299,6 +301,16 @@ class Chooser:
 
     def answered(self, model_id: str) -> None:
         self.failed.pop(model_id, None)
+
+    def learn(self, model_id: str, cid: str, took: float, text: bytes) -> str:
+        """The pool learns from a finished answer; call before done(). -> text for the log"""
+        from . import pool
+        u = pool.usage(text)
+        with self.lock:
+            if not u or model_id in self.cold:
+                return ""
+            r = self.pool.learn(cid, model_id, took, *u, time.monotonic())
+        return f"{took:.1f} s, {u[0]} read, {u[1]} written, x{r:.2f} of the computed time" if r else ""
 
     def done(self, model_id: str, failed: float = 0, cid: str = "") -> None:
         """`failed`: seconds to leave the model out."""

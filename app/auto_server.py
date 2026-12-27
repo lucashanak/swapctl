@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 
 import anyio
@@ -89,12 +90,23 @@ async def _send_watched(request: Request, model: str, body: bytes) -> httpx.Resp
 
 
 def _reply(r: httpx.Response, model: str, finish) -> StreamingResponse:
+    """finish(first and last part of the answer) runs when it has ended."""
+    head, tail = b"", b""
+
+    async def body():
+        nonlocal head, tail
+        async for part in r.aiter_raw():
+            if len(head) < 4096:
+                head += part[:4096]
+            tail = (tail + part)[-4096:]
+            yield part
+
     async def closing():
-        finish()
+        finish(head + b"\n" + tail)
         with anyio.CancelScope(shield=True):
             await r.aclose()
     headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP}
-    out = _Relay(r.aiter_raw(), status_code=r.status_code, headers=headers | {"x-auto-model": model})
+    out = _Relay(body(), status_code=r.status_code, headers=headers | {"x-auto-model": model})
     out.closing = closing
     return out
 
@@ -120,7 +132,7 @@ async def proxy(request: Request, path: str):
         if name.startswith("xtx/"):
             raw = json.dumps({**data, "model": model}).encode()
         try:
-            return _reply(await _send(request, model, raw), model, lambda: None)
+            return _reply(await _send(request, model, raw), model, lambda text: None)
         except httpx.HTTPError as exc:
             return error(502, f"{model}: {exc or type(exc).__name__}")
 
@@ -137,6 +149,7 @@ async def proxy(request: Request, path: str):
         if not model:
             text = "; ".join(f"{m}: {w}" for m, w in why.items()) or "no model is chosen on the Options page"
             return error(503, f"no model for \"{name}\" is available now ({text})")
+        began = time.monotonic()
         try:
             r = await _send_watched(request, model, json.dumps({**data, "model": model}).encode())
         except BaseException as exc:
@@ -148,7 +161,15 @@ async def proxy(request: Request, path: str):
             if r.status_code not in LOAD_ERRORS:
                 chooser.answered(model)
                 log.info("%s -> %s%s", name, model, f" ({cid[:8]})" if cid else "")
-                return _reply(r, model, lambda: chooser.done(model, cid=cid))
+
+                def finish(text: bytes) -> None:
+                    try:
+                        said = chooser.learn(model, cid, time.monotonic() - began, text) if cid else ""
+                        if said:
+                            log.info("pool: %s on %s: %s", cid[:8], model, said)
+                    finally:
+                        chooser.done(model, cid=cid)
+                return _reply(r, model, finish)
             text = (await r.aread())[:300]
             await r.aclose()
             chooser.done(model, auto.COOLDOWN_S, cid)

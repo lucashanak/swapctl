@@ -75,7 +75,7 @@ Without them swapctl falls back to the older test below.
 the first of up to three chosen models whose cards are free. A card is taken while a manual test runs on it,
 while another busy model computes on it, or while somebody holds the GPU lock (`SWAPCTL_SPEED_GPU_LOCK`). The
 lock holder may write `<igpu|dgpu|both|none> <pid> <name>` to `/run/gpu-window`; without it both cards count as taken.
-The virtual model **`pool`** (own section in Options, also selectable as a step of `auto`) spreads several agents over two cards: each conversation (Claude Code session id, else its
+The virtual model **`pool`** (own section in Options, also selectable as a step of `auto`) spreads several agents over two cards: each conversation (Claude Code session id, else its The computed times start from the speed test and are corrected by how long real answers take, per card and number of agents.
 first message) keeps its card and cache and moves only when the other card is clearly faster or its own is taken.
 The answer names the real model. `auto` returns to a better model only after a pause.
 
