@@ -111,10 +111,10 @@ def test_speed_comes_first_and_failures_end(night):
     nightly.set_settings(speed=True)
     for m in ("ig", "ig2", "dg"):
         night.recs[m].test_results = {"iq3": {"score": 1}, "agent3": {"score": 1}}
-    night.recs["ig"].speed_history = [{"kind": "speedtest"}]
+    night.recs["ig"].speed_history = [{"kind": "speedtest", "version": 2}]
     night.recs["ig"].test_results["iq3"]["engine"] = "older engine"     # an IQ result stays valid
     night.recs["dg"].test_results = {}
-    night.recs["dg"].speed_history = [{"kind": "speedtest", "engine": {"cmd": "older engine"}}]
+    night.recs["dg"].speed_history = [{"kind": "speedtest", "version": 2, "engine": {"cmd": "older engine"}}]
     s = nightly.get_settings()
     assert nightly.missing(s) == [("ig2", "speed"), ("dg", "speed"), ("dg", "iq3")]
     assert nightly.missing({**s, "changed": False, "skip": ["ig2"]}) == [("dg", "iq3")]

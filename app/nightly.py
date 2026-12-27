@@ -130,7 +130,7 @@ def missing(s: dict, failures: dict | None = None) -> list[tuple[str, str]]:
             last = speedtest.latest(r)
             changed = bool(last and s["changed"] and (last.get("engine") or {}).get("cmd")
                            and tester.cmd_sig(last["engine"]["cmd"]) != now)
-            if (not last or changed) and failures.get(f"{mid} speed {now}", 0) < MAX_FAILURES:
+            if (speedtest.outdated(last) or changed) and failures.get(f"{mid} speed {now}", 0) < MAX_FAILURES:
                 speed.append((mid, "speed"))
     return speed + (quick or full)
 
@@ -222,7 +222,9 @@ def _note_finished(jobs: list[dict]) -> None:
             if j["status"] == "done":
                 st["failures"].pop(key, None)
                 if j["test_type"] == "speed":
-                    what = f"{(res.get('headline') or {}).get('c1_decode')} t/s"
+                    head = res.get("headline") or {}
+                    what = f"{head.get('c1_decode')} t/s" + (
+                        f" · agent step {head['agent_step_s']} s" if head.get("agent_step_s") else "")
                 else:
                     agent = (res.get("agent") or {}).get("score")
                     what = " · ".join(x for x in (f"IQ {res['score']}%" if "score" in res else "",

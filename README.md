@@ -82,21 +82,30 @@ A queued job (button **Spd** / **Spd+** on the Models page, or
 `POST /api/test/run/{model_id}` with `test_type=speed` and `preset=quick|full`)
 that measures a model over HTTP through llama-swap, the way it is served:
 
-| row | quick (~3-5 min) | full |
+| row | quick (~2-5 min) | full |
 |---|---|---|
-| C1 decode, code and prose prompt, 512 tokens | x2 | x2 |
-| prefill wall time, 8 output tokens | 31K x2 | 8K / 31K / 43K / 175K x2 |
+| C1 decode, 3 code and 3 prose prompts, 256 tokens each | yes | yes |
+| agent step: 1K new tokens on a 30K conversation, 128 tokens out | x4 | x4 |
+| prefill wall time, 8 output tokens | 31K | 8K / 31K / 43K / 175K x2 |
 | short-request TTFT while a 43K prompt prefills | | x2 |
 | C4 / C8 aggregate decode, aggregate wall, median TTFT | C8 x2 | C4 + C8 x3 |
-| peak GTT above idle, energy per output token, mean sclk / PPT | yes | yes |
+| memory of the model's processes, energy per token, clock and power per card | yes | yes |
 
-Requests are greedy with thinking off (reasoning that still comes back is
-counted and shown), each starts with a unique nonce so no prefix cache is reused,
-and a warm-up plus one uncounted 31K prefill run first. The model under test is
-unloaded first so the idle memory reading and the load time start cold. Each
-value is the median over the repeats, shown with its range. A prompt that does
-not fit the model's per-request context (gufo `--context` is per session,
+Requests are greedy with thinking off; a model that thinks anyway is measured on
+its thinking and marked so. The C1 prompts are identical in every run, because
+the text decides how many draft tokens are accepted; an answer shorter than 200
+tokens is dropped and a spare prompt replaces it. Every other request starts with
+a unique nonce so no prefix cache is reused, and a warm-up plus one uncounted 31K
+prefill run first. The agent step uses a 16K conversation when 30K does not fit;
+the result names the depth. With fewer sessions than streams, the time to first
+token is also shown apart for the served and the queued requests. A prompt that
+does not fit the model's per-request context (gufo `--context` is per session,
 llama-server `-c` is shared by its slots) is skipped and listed as skipped.
+
+This is version 2 of the method. Results of version 1 stay in the history, are
+marked "old test" and are measured again by the night tests. A result shows its
+difference from the previous run of the same method, preset and prompts when it
+is larger than the usual noise.
 
 Each run is stored on the model's registry record (`speed_history`, last 20)
 with the engine binary sha256, the cmd sha256 and the prompt-set hash, so two

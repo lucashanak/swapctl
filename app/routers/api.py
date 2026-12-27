@@ -807,7 +807,7 @@ def test_batch(
             tester.enqueue(r.model_id, "iq3", quick=bool(iq3.quick_ids()))
             queued += 1
         if do_speed:
-            if scope != "missing" or not speedtest.latest(r):
+            if scope != "missing" or speedtest.outdated(speedtest.latest(r)):
                 tester.enqueue(r.model_id, "speed", preset="quick")
                 queued += 1
 
@@ -1001,7 +1001,8 @@ def test_export():
         size_gb = round(r.size_bytes / 1024**3, 1) if r.size_bytes else ""
         rows.append({
             "model_id": r.model_id, "size_gb": size_gb, "quant": r.quant or "",
-            "speed": best_speed, "conc_agg": conc_agg, "speed_preset": sp.get("preset") or "",
+            "speed": best_speed, "conc_agg": conc_agg, "prefill": head.get("prefill_tps") or "",
+            "agent_step": head.get("agent_step_s") or "", "speed_version": (sp.get("version") or 1) if sp else "", "speed_preset": sp.get("preset") or "",
             "iq_score": iq_score, "iq_passed": iq_passed, "iq_total": iq_total,
             "iq_dur": iq_dur, "cat_scores": cat_scores,
         })
@@ -1015,7 +1016,8 @@ def test_export():
 
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["model", "size_gb", "quant", "c1_decode_t/s", "conc_agg_t/s", "speed_preset",
+    w.writerow(["model", "size_gb", "quant", "c1_decode_t/s", "prefill_t/s", "agent_step_s", "conc_agg_t/s", "speed_preset",
+                "speed_method",
                 "iq_score", "iq_passed", "iq_total", "iq_time_s",
                 "eff"] + [f"iq_{c}" for c in categories])
     for r in sorted(rows, key=lambda r: r["model_id"]):
@@ -1028,7 +1030,8 @@ def test_export():
             speed_pct = 0
         eff = round(iq * 0.7 + speed_pct * 0.3, 1) if iq and (spd or dur) else ""
         w.writerow([r["model_id"], r["size_gb"], r["quant"],
-                    r["speed"] or "", r["conc_agg"], r["speed_preset"],
+                    r["speed"] or "", r["prefill"], r["agent_step"], r["conc_agg"], r["speed_preset"],
+                    r["speed_version"],
                     r["iq_score"] or "", r["iq_passed"], r["iq_total"],
                     r["iq_dur"] or "", eff] + r["cat_scores"])
     return Response(

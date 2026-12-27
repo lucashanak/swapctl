@@ -1,20 +1,28 @@
 """Speed test: serving metrics of one model over HTTP, through llama-swap.
 
-The method is the scoreboard used for engine work, so its numbers line up with
-an engine comparison run by hand:
+Method v2 (2026-12-27); results of other versions are kept but not compared:
 
-  c1       single-stream decode on a code and a prose prompt, 512 tokens
+  c1       single-stream decode over three code and three prose prompts, 256
+           tokens each, tokens per second over all of them together
+  agent    a 30K conversation that grows by about 1K tokens per turn: the wait
+           for the next 128-token step of a tool loop
   prefill  wall time of a long prompt with 8 output tokens, at 8K/31K/43K/175K
   ttft     short requests arriving while a 43K prompt prefills
   conc     C4 and C8: N streams released together, aggregate decode, aggregate
-           wall and median time to first token
-  sensors  peak GTT above idle, energy per token, mean shader clock and PPT
+           wall and median time to first token; with fewer sessions than
+           streams, the served and the queued ones are also shown apart
+  sensors  memory of the model's own processes, energy per token, shader clock
+           and power of every card the model runs on
 
-Every request is greedy, thinking off (`enable_thinking: false`, and any
-reasoning that still comes back is counted and recorded), and starts with a
-unique nonce so no server can reuse a cached prefix. A warm-up request (which
-also loads the model and gives the load time) and one uncounted 31K prefill
-come first. Each value is the median over repeated legs, with min and max.
+Every request is greedy with thinking off (`enable_thinking: false`). A model
+that thinks anyway is measured on its thinking, and the result says so.
+
+The c1 prompts are the same bytes in every run, because the text a model
+writes decides how many draft tokens are accepted. An answer that ends early
+says little about speed: it is dropped and a spare prompt takes its place. All
+other requests start with a unique nonce so no server can reuse a cached
+prefix. A warm-up request (which also loads the model and gives the load time)
+and one uncounted 31K prefill come first.
 
 A prompt that would not fit the model's per-request context is skipped and
 recorded as skipped, so 175K is simply absent on a 64K model.
@@ -51,22 +59,26 @@ from .config import settings
 
 log = logging.getLogger("swapctl.speedtest")
 
-RESULT_VERSION = 1
+RESULT_VERSION = 2
 HISTORY_CAP = 20
 
 # ---------------------------------------------------------------------------
 # Presets
 # ---------------------------------------------------------------------------
 
-_C1 = {"cases": ["code_5k", "prose_4k"], "reps": 2, "max_tokens": 512}
+_C1 = {"cases": ["code_5k", "prose_4k", "cc_code_0", "cc_prose_0", "cc_code_1", "cc_prose_1"],
+       "spare": ["cc_code_2", "cc_prose_2", "cc_code_3", "cc_prose_3"], "max_tokens": 256, "min_tokens": 200}
+# depths: the first one that fits the context of one request is used
+_AGENT = {"case": "prose_31k", "depths": [30, 16], "turns": 4, "max_tokens": 128, "min_tokens": 48}
 
 PRESETS: dict[str, dict] = {
-    # ~3-5 min on a 35B-A3B MoE: single stream, C8, one prefill depth.
+    # ~2-5 min: single stream, agent steps, one prefill depth, C8.
     "quick": {
         "warm_prefill": "prose_31k",
         "sections": [
             ("c1", _C1),
-            ("prefill", {"cases": ["prose_31k"], "reps": 2}),
+            ("agent", _AGENT),
+            ("prefill", {"cases": ["prose_31k"], "reps": 1}),
             ("conc", {"levels": [8], "reps": 2, "max_tokens": 512}),
         ],
     },
@@ -75,6 +87,7 @@ PRESETS: dict[str, dict] = {
         "warm_prefill": "prose_31k",
         "sections": [
             ("c1", _C1),
+            ("agent", _AGENT),
             ("prefill", {"cases": ["code_8k", "prose_31k", "code_43k", "code_175k"], "reps": 2}),
             ("ttft", {"long": "code_43k", "arrivals": [1.0, 3.0, 5.0], "reps": 2}),
             ("conc", {"levels": [4, 8], "reps": 3, "max_tokens": 512}),
@@ -246,19 +259,19 @@ def _int(v: str | None) -> int | None:
 def engine_limits(cmd: str, registry_ctx: int = 0) -> dict:
     """Per-request context and session count from a llama-swap cmd line.
 
-    gufo's --context is per session. llama-server's -c is shared by its
+    gufo's --context is per session, and so is crucible's --ctx with --streams. llama-server's -c is shared by its
     --parallel slots unless --kv-unified, so one request gets c / parallel.
     """
     try:
         toks = shlex.split(cmd.replace("\\\n", " "))
     except ValueError:
         toks = cmd.split()
-    is_gufo = any(Path(t).name == "gufo" for t in toks[:6])
-    ctx = _int(_flag(toks, ("--context", "-c", "--ctx-size")))
-    sessions = _int(_flag(toks, ("--sessions", "-j") if is_gufo else ("--parallel", "-np")))
+    is_gufo = any(Path(t).name == "gufo" and toks[i + 1:i + 2] == ["serve"] for i, t in enumerate(toks))
+    ctx = _int(_flag(toks, ("--context", "-c", "--ctx-size", "--ctx")))
+    sessions = _int(_flag(toks, ("--sessions", "-j") if is_gufo else ("--parallel", "-np", "--streams")))
     per_request = ctx
     if ctx and not is_gufo and sessions and sessions > 1 and not (
-            "--kv-unified" in toks or "-kvu" in toks):
+            "--streams" in toks or "--kv-unified" in toks or "-kvu" in toks):
         per_request = ctx // sessions
     if not per_request:
         per_request = registry_ctx or None
@@ -321,9 +334,61 @@ def held_locks(gpu_lock: str = "", build_lock: str = "", timeout_s: float = 1440
 # Sensors
 # ---------------------------------------------------------------------------
 
-def _find_gpu() -> dict | None:
-    from . import runlog
-    return runlog._find_gpu_sysfs()
+def _cards() -> dict[str, dict]:
+    """{"igpu" | "dgpu": {dev, hwmon, pci}} of the amdgpu cards of this host."""
+    from . import gpus
+    out: dict[str, dict] = {}
+    for c in gpus.cards():
+        if c["hwmon"]:
+            out.setdefault("igpu" if c["integrated"] else "dgpu",
+                           {"dev": str(c["dev"]), "hwmon": str(c["hwmon"]), "pci": c["pci"]})
+    return out
+
+
+def gpu_memory(pid: int | str, proc: Path = Path("/proc")) -> dict[str, dict[str, float]]:
+    """GPU memory of one process from its DRM fdinfo: {pci: {"gtt": GiB, "vram": GiB}}.
+    Several file descriptors of one DRM client report the same memory once."""
+    out: dict[str, dict[str, float]] = {}
+    seen = set()
+    try:
+        fds = list((proc / str(pid) / "fdinfo").iterdir())
+    except OSError:
+        return out
+    for fd in fds:
+        try:
+            text = fd.read_text()
+        except OSError:
+            continue
+        if "drm-client-id:" not in text:
+            continue
+        kv = {k: v.strip() for k, _, v in (ln.partition(":") for ln in text.splitlines())}
+        key = (kv.get("drm-pdev"), kv.get("drm-client-id"))
+        if key in seen or not key[0]:
+            continue
+        seen.add(key)
+        for kind in ("gtt", "vram"):
+            m = re.match(r"(\d+)\s*(KiB|MiB)?", kv.get(f"drm-memory-{kind}") or kv.get(f"drm-resident-{kind}") or "")
+            if m:
+                gib = int(m.group(1)) / {"KiB": 2 ** 20, "MiB": 2 ** 10}.get(m.group(2), 2 ** 30)
+                mem = out.setdefault(key[0], {"gtt": 0.0, "vram": 0.0})
+                mem[kind] += gib
+    return out
+
+
+def gpu_pids(proc: Path = Path("/proc")) -> set[int]:
+    """Processes that hold GPU memory now."""
+    try:
+        pids = [int(p.name) for p in proc.iterdir() if p.name.isdigit()]
+    except OSError:
+        return set()
+    return {p for p in pids if any(m["gtt"] + m["vram"] > 0.05 for m in gpu_memory(p, proc).values())}
+
+
+def _cmdline(pid: int) -> str:
+    try:
+        return shlex.join(Path(f"/proc/{pid}/cmdline").read_text().rstrip("\0").split("\0"))
+    except OSError:
+        return ""
 
 
 def _read_num(path: str, scale: float) -> float | None:
@@ -347,46 +412,60 @@ def _read_sclk(dev: str, hwmon: str) -> float | None:
 
 
 class Sensors:
-    """0.2 s samples of shader clock, package power (PPT), GTT and VRAM used.
-    A no-op without amdgpu sysfs."""
+    """0.2 s samples of shader clock and power of every card, and the GPU
+    memory of the model's processes once `watch` has named them (memory in GTT
+    is system RAM). A no-op without amdgpu sysfs."""
 
     def __init__(self, interval: float = 0.2):
         self.interval = interval
         self.samples: list[dict] = []
-        self._paths = _find_gpu()
+        self.pids: list[int] = []
+        self._cards = _cards()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     @property
     def available(self) -> bool:
-        return self._paths is not None
+        return bool(self._cards)
 
     def read(self) -> dict:
-        dev, hw = self._paths["dev"], self._paths["hwmon"]
-        ppt = _read_num(hw + "/power1_input", 1e6)
-        if ppt is None:
-            ppt = _read_num(hw + "/power1_average", 1e6)
-        return {"t": time.time(), "sclk": _read_sclk(dev, hw), "ppt": ppt,
-                "gtt": _read_num(dev + "/mem_info_gtt_used", 2 ** 30),
-                "vram": _read_num(dev + "/mem_info_vram_used", 2 ** 30)}
+        s: dict = {"t": time.time()}
+        for k, c in self._cards.items():
+            ppt = _read_num(c["hwmon"] + "/power1_input", 1e6)
+            s[f"{k}_ppt"] = ppt if ppt is not None else _read_num(c["hwmon"] + "/power1_average", 1e6)
+            s[f"{k}_sclk"] = _read_sclk(c["dev"], c["hwmon"])
+        if self.pids:
+            s.update(self.memory())
+        return s
 
-    def idle(self, seconds: float = 1.0) -> dict:
-        if not self._paths:
-            return {}
-        s = []
-        end = time.time() + seconds
-        while time.time() < end:
-            s.append(self.read())
-            time.sleep(0.1)
-        out = {}
-        for k in ("gtt", "vram"):
-            vals = [x[k] for x in s if x.get(k) is not None]
-            if vals:
-                out[k] = statistics.median(vals)
+    def memory(self) -> dict:
+        """{igpu, dgpu: GiB on that card, ram, vram: GiB in system RAM and in discrete VRAM}"""
+        out = {"ram": 0.0, "vram": 0.0, **{k: 0.0 for k in self._cards}}
+        by_pci = {c["pci"]: k for k, c in self._cards.items()}
+        for pid in self.pids:
+            for pci, m in gpu_memory(pid).items():
+                k = by_pci.get(pci)
+                if k:
+                    out[k] += m["gtt"] + m["vram"]
+                    out["ram"] += m["gtt"] + (m["vram"] if k == "igpu" else 0.0)
+                    out["vram"] += m["vram"] if k == "dgpu" else 0.0
         return out
 
+    def watch(self, pids: Iterable[int]) -> None:
+        self.pids = sorted(pids)
+
+    def used_cards(self) -> list[str]:
+        """Cards that held at least 0.5 GiB of the model."""
+        return [k for k in self._cards if max((s.get(k) or 0.0 for s in self.samples), default=0.0) >= 0.5]
+
+    def idle(self) -> dict:
+        """Memory in use on the integrated GPU before the load, for the error text."""
+        c = self._cards.get("igpu")
+        gtt = _read_num(c["dev"] + "/mem_info_gtt_used", 2 ** 30) if c else None
+        return {} if gtt is None else {"gtt": gtt}
+
     def start(self) -> None:
-        if self._paths:
+        if self._cards:
             self._thread = threading.Thread(target=self._loop, daemon=True, name="speed-sensors")
             self._thread.start()
 
@@ -413,7 +492,7 @@ def consume_stream(lines: Iterable[str], clock: Callable[[], float] = time.monot
     usage = finish = timings = None
     chunks = 0
     content: list[str] = []
-    reasoning_chars = 0
+    reasoning: list[str] = []
     for line in lines:
         if not line or not line.startswith("data:"):
             continue
@@ -441,9 +520,10 @@ def consume_stream(lines: Iterable[str], clock: Callable[[], float] = time.monot
             last = now
             chunks += 1
             content.append(c)
-            reasoning_chars += len(r)
+            reasoning.append(r)
     return {"first": first, "last": last, "usage": usage, "finish": finish, "chunks": chunks,
-            "text": "".join(content), "reasoning_chars": reasoning_chars, "timings": timings}
+            "text": "".join(content), "reasoning": "".join(reasoning),
+            "reasoning_chars": sum(map(len, reasoning)), "timings": timings}
 
 
 def request_metrics(t0: float, end: float, s: dict) -> dict:
@@ -463,11 +543,14 @@ def request_metrics(t0: float, end: float, s: dict) -> dict:
     return {"t0": t0, "end": end, "first": first, "last": last, "ttft": ttft, "decode_tps": dec,
             "prompt_tokens": u.get("prompt_tokens"), "completion_tokens": ct,
             "usage_reported": counted, "finish": s["finish"], "reasoning_chars": s["reasoning_chars"],
+            "content_chars": len(s["text"]),
+            "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens"),
             "draft_accept_pct": accept, "sha": hashlib.sha1(s["text"].encode()).hexdigest()[:12]}
 
 
-def _body(model: str, content: str, max_tokens: int, stream: bool) -> dict:
-    body = {"model": model, "messages": [{"role": "user", "content": content}],
+def _body(model: str, content: str | list[dict], max_tokens: int, stream: bool) -> dict:
+    messages = [{"role": "user", "content": content}] if isinstance(content, str) else content
+    body = {"model": model, "messages": messages,
             "max_tokens": max_tokens, "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": False}}
     if stream:
@@ -478,7 +561,8 @@ def _body(model: str, content: str, max_tokens: int, stream: bool) -> dict:
     return body
 
 
-def stream_chat(base: str, model: str, content: str, max_tokens: int, timeout: float = 1800.0) -> dict:
+def stream_chat(base: str, model: str, content: str | list[dict], max_tokens: int, timeout: float = 1800.0) -> dict:
+    """One streamed request; content is a prompt or a whole conversation. _reply is the assistant message."""
     t0 = time.monotonic()
     err = None
     s = {"first": None, "last": None, "usage": None, "finish": None, "chunks": 0, "text": "",
@@ -495,6 +579,8 @@ def stream_chat(base: str, model: str, content: str, max_tokens: int, timeout: f
         err = f"{type(exc).__name__}: {str(exc)[:200]}"
     rec = request_metrics(t0, time.monotonic(), s)
     rec["err"] = err
+    rec["_reply"] = {"role": "assistant", "content": s["text"],
+                     **({"reasoning_content": s["reasoning"]} if s.get("reasoning") else {})}
     return rec
 
 
@@ -523,6 +609,11 @@ def _nonce_run(prompt: str) -> str:
     return f"Run id: {uuid.uuid4().hex}\n\n" + prompt
 
 
+def _fixed_run(case: str, prompt: str) -> str:
+    """Same shape as _nonce_run, same bytes in every run."""
+    return f"Run id: {hashlib.sha256(f'speed-v2:{case}'.encode()).hexdigest()[:32]}\n\n" + prompt
+
+
 def _nonce_read(prompt: str) -> str:
     return f"Request {uuid.uuid4().hex[:12]}. Read the following and answer briefly at the end.\n\n" + prompt
 
@@ -539,36 +630,57 @@ def _fmt(x: float, m: float) -> str:
     return f"{x:.1f}"
 
 
-def _row(key: str, label: str, values: list[float], better: str) -> dict | None:
+def _row(key: str, label: str, values: list[float], better: str, value: float | None = None) -> dict | None:
+    """One result row. Its value is the median unless the caller aggregates otherwise."""
     vals = [float(v) for v in values if v is not None]
     if not vals:
         return None
-    m = statistics.median(vals)
+    m = statistics.median(vals) if value is None else value
     text = _fmt(m, m) + (f" [{_fmt(min(vals), m)}–{_fmt(max(vals), m)}]" if len(vals) > 1 else "")
     return {"key": key, "label": label, "better": better, "median": round(m, 4),
             "min": round(min(vals), 4), "max": round(max(vals), 4), "n": len(vals),
             "values": [round(v, 4) for v in vals], "text": text}
 
 
-def _window(samples: list[dict], a: float, b: float) -> dict | None:
-    w = [s for s in samples if a <= s["t"] <= b and s.get("ppt") is not None]
-    if len(w) < 2:
+def _window(samples: list[dict], a: float, b: float, cards: list[str]) -> dict | None:
+    """Energy of the given cards together, and mean power and clock of each."""
+    w = [s for s in samples if a <= s["t"] <= b and all(s.get(f"{c}_ppt") is not None for c in cards)]
+    if len(w) < 2 or not cards:
         return None
-    joules = sum((w[i + 1]["t"] - w[i]["t"]) * w[i]["ppt"] for i in range(len(w) - 1))
-    sclk = [s["sclk"] for s in w if s.get("sclk") is not None]
-    return {"J": joules, "ppt": statistics.mean(s["ppt"] for s in w),
-            "sclk": statistics.mean(sclk) if sclk else None}
+    out: dict = {"J": sum((w[i + 1]["t"] - w[i]["t"]) * sum(w[i][f"{c}_ppt"] for c in cards)
+                          for i in range(len(w) - 1))}
+    for c in cards:
+        sclk = [s[f"{c}_sclk"] for s in w if s.get(f"{c}_sclk") is not None]
+        out[c] = {"ppt": statistics.mean(s[f"{c}_ppt"] for s in w),
+                  "sclk": statistics.mean(sclk) if sclk else None}
+    return out
+
+
+def _pooled_tps(recs: list[dict]) -> float | None:
+    """Tokens per second over several answers together."""
+    ok = [(r["completion_tokens"] - 1, r["decode_tps"]) for r in recs
+          if r.get("decode_tps") and (r.get("completion_tokens") or 0) > 1]
+    return sum(n for n, _ in ok) / sum(n / t for n, t in ok) if ok else None
+
+
+def _good_c1(records: list[dict]) -> list[dict]:
+    return [r for r in records if r.get("section") == "c1" and not r.get("err") and not r.get("short")]
+
+
+_CARD_NAME = {"igpu": "iGPU", "dgpu": "discrete GPU"}
 
 
 def summarize(records: list[dict], sensors: list[dict] | None = None,
-              windows: dict | None = None, idle: dict | None = None) -> list[dict]:
-    """Rows in scoreboard order from the run's raw records. Errored records do
-    not count; a C-level rep with any errored stream is dropped whole."""
+              windows: dict | None = None, cards: list[str] | None = None) -> list[dict]:
+    """Result rows in display order from the run's raw records. Errored records
+    and answers that ended early do not count; a C-level rep with any errored
+    stream is dropped whole. cards are the ones the model runs on."""
     sensors = sensors or []
     windows = windows or {}
-    idle = idle or {}
+    cards = cards or []
     out: list[dict] = []
     keyed: dict[str, list] = {}
+    pooled: dict[str, float | None] = {}
     order: list[tuple[str, str, str]] = []
 
     def add(key, label, value, better):
@@ -580,22 +692,41 @@ def summarize(records: list[dict], sensors: list[dict] | None = None,
         keyed[key].append(value)
 
     for r in records:
-        sec = r.get("section")
-        if sec == "load":
+        if r.get("section") == "load":
             add("load_s", "load + first reply (s)", r.get("wall"), "lo")
-        elif sec == "c1" and not r.get("err"):
-            kind = r["case"].split("_")[0]
+    c1 = _good_c1(records)
+    for kind in ("code", "prose"):
+        mine = [r for r in c1 if kind in r["case"].split("_")]
+        for r in mine:
             add(f"c1_decode_{kind}", f"C1 decode {kind} (tok/s)", r.get("decode_tps"), "hi")
+        pooled[f"c1_decode_{kind}"] = _pooled_tps(mine)
+    for kind in ("code", "prose"):
+        for r in c1:
+            if kind in r["case"].split("_"):
+                add(f"c1_accept_{kind}", f"C1 draft acceptance {kind} (%)", r.get("draft_accept_pct"), "info")
     for r in records:
-        if r.get("section") == "c1" and not r.get("err"):
-            kind = r["case"].split("_")[0]
-            add(f"c1_accept_{kind}", f"C1 draft acceptance {kind} (%)", r.get("draft_accept_pct"), "info")
+        if r.get("section") == "agent" and r.get("turn") and not r.get("err"):
+            d = f"{r['depth_k']}K"
+            add("agent_step", f"agent step at {d}: 1K new, 128 out (s)", r.get("step_s"), "lo")
+    for r in records:
+        if r.get("section") == "agent" and r.get("turn") and not r.get("err"):
+            add("agent_ttft", "agent step, time to first token (s)", r.get("ttft"), "lo")
+            if r.get("cached_tokens") is not None and r.get("prompt_tokens"):
+                add("agent_cached", "agent step, prompt from cache (%)",
+                    100.0 * r["cached_tokens"] / r["prompt_tokens"], "info")
     for r in records:
         if r.get("section") == "conc" and not r.get("errors"):
             n = r["n"]
             add(f"conc{n}_agg_decode", f"CONC{n} aggregate decode (tok/s)", r.get("agg_decode_tps"), "hi")
             add(f"conc{n}_agg_wall", f"CONC{n} aggregate wall (tok/s)", r.get("agg_tps_wall"), "hi")
             add(f"conc{n}_ttft", f"CONC{n} median TTFT (s)", r.get("median_ttft"), "lo")
+            q = r.get("sessions")
+            if q and q < n:
+                t = sorted(p["ttft"] for p in r.get("per", []) if p.get("ttft") is not None)
+                if len(t) == n:
+                    add(f"conc{n}_ttft_served", f"CONC{n} TTFT of the first {q} (s)", statistics.median(t[:q]), "lo")
+                    add(f"conc{n}_ttft_queued", f"CONC{n} TTFT of the {n - q} queued, {q} sessions (s)",
+                        statistics.median(t[q:]), "lo")
     for r in records:
         if r.get("section") == "prefill" and not r.get("err"):
             d = _DEPTH_LABEL.get(r["case"], r["case"])
@@ -614,37 +745,34 @@ def summarize(records: list[dict], sensors: list[dict] | None = None,
         if lg.get("ttft") is not None and not lg.get("err"):
             add("ttft_long", f"43K TTFT with {len(r.get('short', []))} short arrivals (s)", lg["ttft"], "lo")
 
-    if sensors:
-        for k, label in (("gtt", "peak GTT above idle (GiB)"), ("vram", "peak VRAM above idle (GiB)")):
-            vals = [s[k] for s in sensors if s.get(k) is not None]
-            if vals and idle.get(k) is not None:
-                peak = max(vals) - idle[k]
-                if k == "gtt" or peak > 0.05:
-                    add(f"{k}_peak", label, peak, "lo")
-        for r in records:
-            if r.get("section") != "prefill" or r.get("err") or not r.get("prompt_tokens"):
-                continue
-            if r["case"] not in ("code_43k", "code_175k", "prose_31k"):
-                continue
-            w = _window(sensors, r["e0"], r["e1"])
-            if w:
-                d = _DEPTH_LABEL.get(r["case"], r["case"])
-                add(f"prefill_{d.lower()}_energy", f"prefill {d} energy (mJ/prompt token)",
-                    w["J"] / r["prompt_tokens"] * 1e3, "lo")
-        cw = windows.get("conc")
-        if cw:
-            w = _window(sensors, cw[0], cw[1])
-            toks = sum(r.get("total_tokens") or 0 for r in records
-                       if r.get("section") == "conc" and not r.get("errors"))
-            levels = "+".join(f"C{n}" for n in sorted({r["n"] for r in records if r.get("section") == "conc"}))
-            if w and toks:
-                add("conc_energy", f"{levels} energy (J/output token)", w["J"] / toks, "lo")
-            if w:
-                add("conc_sclk", "conc mean sclk (MHz)", w["sclk"], "info")
-                add("conc_ppt", "conc mean PPT (W)", w["ppt"], "info")
+    for k, label in (("ram", "model memory, system RAM (GiB)"), ("vram", "model memory, discrete GPU (GiB)")):
+        peak = max((s[k] for s in sensors if s.get(k) is not None), default=0.0)
+        if peak > 0.05:
+            add(f"mem_{k}", label, peak, "lo")
+    for r in records:
+        if r.get("section") != "prefill" or r.get("err") or not r.get("prompt_tokens"):
+            continue
+        if r["case"] not in ("code_43k", "code_175k", "prose_31k"):
+            continue
+        w = _window(sensors, r["e0"], r["e1"], cards)
+        if w:
+            d = _DEPTH_LABEL.get(r["case"], r["case"])
+            add(f"prefill_{d.lower()}_energy", f"prefill {d} energy (mJ/prompt token)",
+                w["J"] / r["prompt_tokens"] * 1e3, "lo")
+    cw = windows.get("conc")
+    w = _window(sensors, cw[0], cw[1], cards) if cw else None
+    if w:
+        toks = sum(r.get("total_tokens") or 0 for r in records
+                   if r.get("section") == "conc" and not r.get("errors"))
+        levels = "+".join(f"C{n}" for n in sorted({r["n"] for r in records if r.get("section") == "conc"}))
+        if toks:
+            add("conc_energy", f"{levels} energy (J/output token)", w["J"] / toks, "lo")
+        for c in cards:
+            add(f"conc_sclk_{c}", f"conc mean clock {_CARD_NAME[c]} (MHz)", w[c]["sclk"], "info")
+            add(f"conc_ppt_{c}", f"conc mean power {_CARD_NAME[c]} (W)", w[c]["ppt"], "info")
 
     for key, label, better in order:
-        row = _row(key, label, keyed[key], better)
+        row = _row(key, label, keyed[key], better, pooled.get(key))
         if row:
             out.append(row)
     return out
@@ -653,20 +781,51 @@ def summarize(records: list[dict], sensors: list[dict] | None = None,
 def headline(rows: list[dict], records: list[dict]) -> dict:
     """The few numbers the model table shows."""
     by = {r["key"]: r for r in rows}
-    c1 = [r["decode_tps"] for r in records
-          if r.get("section") == "c1" and not r.get("err") and r.get("decode_tps")]
+    c1 = _pooled_tps(_good_c1(records))
     conc = [k for k in by if re.fullmatch(r"conc\d+_agg_decode", k)]
     top = max(conc, key=lambda k: int(re.search(r"\d+", k).group())) if conc else None
+    # The depth every preset measures, so a quick and a full run show the same thing.
     pf = [k for k in by if re.fullmatch(r"prefill_\d+k_tps", k)]
-    deepest = max(pf, key=lambda k: int(re.search(r"\d+", k).group())) if pf else None
+    depth = ("prefill_31k_tps" if "prefill_31k_tps" in by else
+             max(pf, key=lambda k: int(re.search(r"\d+", k).group())) if pf else None)
+    agent = next((r for r in records if r.get("section") == "agent"), {})
     return {
-        "c1_decode": round(statistics.median(c1), 1) if c1 else None,
+        "c1_decode": round(c1, 1) if c1 else None,
+        "agent_step_s": round(by["agent_step"]["median"], 2) if "agent_step" in by else None,
+        "agent_depth": f"{agent['depth_k']}K" if "agent_step" in by else None,
         "conc_agg_decode": round(by[top]["median"], 1) if top else None,
         "conc_level": int(re.search(r"\d+", top).group()) if top else None,
-        "prefill_tps": round(by[deepest]["median"]) if deepest else None,
-        "prefill_depth": by[deepest]["label"].split()[1] if deepest else None,
-        "gtt_peak_gib": round(by["gtt_peak"]["median"], 2) if "gtt_peak" in by else None,
+        "prefill_tps": round(by[depth]["median"]) if depth else None,
+        "prefill_depth": by[depth]["label"].split()[1] if depth else None,
+        "ram_gib": round(by["mem_ram"]["median"], 1) if "mem_ram" in by else None,
+        "vram_gib": round(by["mem_vram"]["median"], 1) if "mem_vram" in by else None,
     }
+
+
+# Differences between two runs of an unchanged engine stay below these (percent).
+_NOISE = {"c1_decode": 4, "prefill": 4, "conc": 6, "agent": 10}
+
+
+def compare(run: dict, runs: list[dict]) -> dict:
+    """{row key: {"pct", "better", "was"}} of a run against the previous one with the
+    same method, preset and prompts; only the rows that moved more than noise."""
+    before = runs[:next((i for i, r in enumerate(runs) if r is run), len(runs))]
+    same = lambda r: (r.get("version"), r.get("preset"), (r.get("prompt_set") or {}).get("sha"),
+                      (r.get("thinking") or {}).get("measured_on"))
+    prev = next((r for r in reversed(before) if same(r) == same(run)), None)
+    if not prev or run.get("version") != RESULT_VERSION:
+        return {}
+    was = {r["key"]: r for r in prev["rows"]}
+    out = {}
+    for r in run["rows"]:
+        old = was.get(r["key"])
+        limit = next((v for k, v in _NOISE.items() if r["key"].startswith(k)), None)
+        if not old or old["label"] != r["label"] or not old["median"] or limit is None or r["better"] == "info":
+            continue
+        pct = 100.0 * (r["median"] / old["median"] - 1)
+        if abs(pct) > limit:
+            out[r["key"]] = {"pct": round(pct), "better": (pct > 0) == (r["better"] == "hi"), "was": old["text"]}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -723,7 +882,9 @@ def _cases(preset: str) -> list[str]:
     cases = [PRESETS[preset]["warm_prefill"]]
     for sec, cfg in plan(preset):
         if sec in ("c1", "prefill"):
-            cases += cfg["cases"]
+            cases += cfg["cases"] + cfg.get("spare", [])
+        elif sec == "agent":
+            cases.append(cfg["case"])
         elif sec == "ttft":
             cases.append(cfg["long"])
         elif sec == "conc":
@@ -734,7 +895,11 @@ def _cases(preset: str) -> list[str]:
 def _steps(preset: str) -> int:
     n = 2  # warm + uncounted prefill
     for sec, cfg in plan(preset):
-        if sec in ("c1", "prefill"):
+        if sec == "c1":
+            n += len(cfg["cases"])
+        elif sec == "agent":
+            n += 1 + cfg["turns"]
+        elif sec == "prefill":
             n += len(cfg["cases"]) * cfg["reps"]
         elif sec == "ttft":
             n += cfg["reps"]
@@ -790,6 +955,7 @@ def run(model_id: str, preset: str = "quick",
         others_before = [m for m in running if m != model_id]
         sensors = Sensors()
         idle = sensors.idle()
+        pids_before = gpu_pids() if sensors.available else set()
         sensors.start()
         records: list[dict] = []
         skipped: list[dict] = []
@@ -805,6 +971,11 @@ def run(model_id: str, preset: str = "quick",
                 raise SwapctlError(f"warm-up failed: {w['err'][:300]}{held}{others}")
             records.append({"section": "load", "wall": w["end"] - w["t0"], "cold": cold,
                             "reasoning_chars": w["reasoning_chars"]})
+            if sensors.available:
+                sensors.watch(gpu_pids() - pids_before)
+                for pid in sensors.pids:  # a start script hides the session count from the config
+                    live = engine_limits(_cmdline(pid))
+                    limits = {k: limits[k] or live[k] for k in limits}
             report("warm-up done")
             check()
             wp = PRESETS[preset]["warm_prefill"]
@@ -816,18 +987,33 @@ def run(model_id: str, preset: str = "quick",
             for sec, cfg in sections:
                 check()
                 if sec == "c1":
-                    for rep in range(cfg["reps"]):
-                        for case in cfg["cases"]:
+                    spare = list(cfg["spare"])
+                    for i, first in enumerate(cfg["cases"], 1):
+                        kind = "code" if "code" in first else "prose"
+                        case: str | None = first
+                        r: dict = {}
+                        while case:
                             check()
                             p = prompts[case]
                             if not fits(p["est_tokens"], cfg["max_tokens"], limits["ctx_per_request"]):
                                 skipped.append({"section": sec, "case": case, "reason": "context"})
-                                report(f"C1 {case} skipped (context)")
-                                continue
-                            r = stream_chat(base, model_id, _nonce_run(p["text"]), cfg["max_tokens"])
-                            records.append({"section": "c1", "case": case, "rep": rep, **r})
-                            report(f"C1 {case} rep {rep + 1}/{cfg['reps']}"
-                                   + (f": {r['decode_tps']:.1f} tok/s" if r.get("decode_tps") else ""))
+                                break
+                            r = stream_chat(base, model_id, _fixed_run(case, p["text"]), cfg["max_tokens"])
+                            r.pop("_reply", None)
+                            r["short"] = not r["err"] and (r["completion_tokens"] or 0) < cfg["min_tokens"]
+                            records.append({"section": "c1", "case": case, **r})
+                            if not r["short"]:
+                                break
+                            skipped.append({"section": sec, "case": case,
+                                            "reason": f"answer ended after {r['completion_tokens']} tokens"})
+                            case = next((c for c in spare if kind in c), None)
+                            if case:
+                                spare.remove(case)
+                        report(f"C1 {kind} {i}/{len(cfg['cases'])}"
+                               + (f": {r['decode_tps']:.1f} tok/s" if r.get("decode_tps") else ""))
+                elif sec == "agent":
+                    _agent_leg(base, model_id, prompts[cfg["case"]], cfg, limits["ctx_per_request"],
+                               records, skipped, report, check)
                 elif sec == "prefill":
                     for rep in range(cfg["reps"]):
                         for case in cfg["cases"]:
@@ -864,7 +1050,7 @@ def run(model_id: str, preset: str = "quick",
                             report(f"C{n} rep {rep + 1}/{cfg['reps']}", advance=False)
                             agg = _conc_leg(base, model_id, [prompts[c]["text"] for c in _CONC_PROMPTS[:n]],
                                             cfg["max_tokens"])
-                            records.append({"section": "conc", "rep": rep, **agg})
+                            records.append({"section": "conc", "rep": rep, "sessions": limits["sessions"], **agg})
                             report(f"C{n} rep {rep + 1}/{cfg['reps']}: "
                                    + (f"{agg['agg_decode_tps']:.0f} tok/s" if agg.get("agg_decode_tps") else "error"))
                     windows["conc"] = (c0, time.time())
@@ -872,7 +1058,10 @@ def run(model_id: str, preset: str = "quick",
             samples = sensors.stop()
             others_after = [m for m in _running(base) if m != model_id]
 
-    rows = summarize(records, samples, windows, idle)
+    cards = sensors.used_cards()
+    rows = summarize(records, samples, windows, cards)
+    c1 = _good_c1(records)
+    thought = sum(r["reasoning_chars"] for r in c1) > sum(r.get("content_chars") or 0 for r in c1)
     reasoning = sum(r.get("reasoning_chars") or 0 for r in records)
     reasoning += sum((s.get("reasoning_chars") or 0) for r in records for s in r.get("per", []))
     errors = [{"section": r["section"], "case": r.get("case"), "err": r["err"]}
@@ -885,7 +1074,9 @@ def run(model_id: str, preset: str = "quick",
         "duration_s": round(time.time() - t_start, 1),
         "engine": engine, "limits": limits,
         "prompt_set": prompt_set(prompts),
-        "thinking": {"requested": "off", "reasoning_chars": reasoning},
+        "thinking": {"requested": "off", "reasoning_chars": reasoning,
+                     "measured_on": "thinking" if thought else "answer"},
+        "cards": cards,
         "cold_start": cold,
         "other_models_running": sorted(set(others_before) | set(others_after)),
         "sensors_available": bool(samples),
@@ -893,6 +1084,54 @@ def run(model_id: str, preset: str = "quick",
         "skipped": skipped, "errors": errors,
         "_records": records, "_samples": samples,
     }
+
+
+def _tool_output(turn: int) -> str:
+    """About 1K tokens of new text per turn, the size of a file read or a test log."""
+    rng = random.Random(f"swapctl-speed-v2:agent:{turn}")
+    return ("Tool result:\n\n" + _gen_code(rng, 3400)
+            + "\n\nExplain in a few paragraphs of plain text what this result shows and what you would check next.")
+
+
+def agent_depth(text: str, est_tokens: int, cfg: dict, ctx: int | None) -> tuple[int, str] | None:
+    """(depth in K, conversation start of that size), or None when no depth fits."""
+    grown = cfg["turns"] * 1700 + (cfg["turns"] + 1) * cfg["max_tokens"]
+    for k in cfg["depths"]:
+        if fits(k * 1000 + grown, 0, ctx) and est_tokens >= k * 1000:
+            return k, text[:int(len(text) * k * 1000 / est_tokens)]
+    return None
+
+
+def _agent_leg(base: str, model: str, prompt: dict, cfg: dict, ctx: int | None,
+               records: list[dict], skipped: list[dict], report, check) -> None:
+    """One conversation as a tool loop sends it: the whole history every turn,
+    replies returned as the server sent them. The first turn only builds the
+    context. step_s is what the user waits for a step of max_tokens tokens."""
+    got = agent_depth(prompt["text"], prompt["est_tokens"], cfg, ctx)
+    if not got:
+        skipped.append({"section": "agent", "case": "agent", "reason": "context"})
+        for _ in range(cfg["turns"] + 1):
+            report("agent steps skipped (context)")
+        return
+    depth, text = got
+    messages: list[dict] = [{"role": "user", "content": _nonce_read(text)}]
+    failed = False
+    for turn in range(cfg["turns"] + 1):
+        check()
+        if failed:
+            report("agent step skipped (error)")
+            continue
+        if turn:
+            messages.append({"role": "user", "content": _tool_output(turn)})
+        r = stream_chat(base, model, messages, cfg["max_tokens"])
+        messages.append(r.pop("_reply", None) or {"role": "assistant", "content": ""})
+        n = r.get("completion_tokens") or 0
+        step = None
+        if not r["err"] and r.get("decode_tps") and n >= cfg["min_tokens"]:
+            step = r["ttft"] + (cfg["max_tokens"] - 1) / r["decode_tps"]
+        records.append({"section": "agent", "case": f"turn {turn}", "turn": turn, "depth_k": depth, "step_s": step, **r})
+        failed = bool(r["err"])
+        report(f"agent step {turn}/{cfg['turns']}" + (f": {step:.1f} s" if step and turn else ""))
 
 
 def _ttft_leg(base: str, model: str, long_text: str, arrivals: list[float]) -> dict:
@@ -996,9 +1235,9 @@ def _compact(samples: list[dict]) -> dict:
     if not samples:
         return {"available": False}
     t0 = samples[0]["t"]
+    keys = sorted({k for s in samples for k in s} - {"t"})
     return {"available": True, "t0": t0,
-            **{k: [None if s.get(k) is None else round(s[k], 3) for s in samples]
-               for k in ("sclk", "ppt", "gtt", "vram")},
+            **{k: [None if s.get(k) is None else round(s[k], 3) for s in samples] for k in keys},
             "dt_s": [round(s["t"] - t0, 2) for s in samples]}
 
 
@@ -1011,3 +1250,8 @@ def runs_of(rec) -> list[dict]:
 def latest(rec) -> dict | None:
     r = runs_of(rec)
     return r[-1] if r else None
+
+
+def outdated(run: dict | None) -> bool:
+    """No run yet, or one measured with an earlier method: its numbers do not compare."""
+    return not run or (run.get("version") or 1) < RESULT_VERSION

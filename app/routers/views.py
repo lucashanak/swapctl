@@ -556,6 +556,8 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
             "device": "dgpu" if r.model_id in on_xtx else "igpu",
             "speed": speed,
             "speed_runs": speed_runs[-6:][::-1],
+            "speed_old": bool(speed) and speedtest.outdated(speed),
+            "speed_delta": speedtest.compare(speed, speed_runs) if speed else {},
             "current_backend_id": current_backend_id,
             "best_speed": best_speed,
             "speed_from_iq": speed_from_iq,

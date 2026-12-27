@@ -105,7 +105,8 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
         head = (speedtest.latest(r) or {}).get("headline") or {}
         gen = head.get("c1_decode") or iq.get("decode_tps") or 0.0
         pp = head.get("prefill_tps") or 0.0
-        vram = head["gtt_peak_gib"] * 1024 if head.get("gtt_peak_gib") else None
+        # both cards together; runs of the first method read the wrong card
+        vram = ((head.get("ram_gib") or 0) + (head.get("vram_gib") or 0)) * 1024 or None
 
         cats = {}
         for name, block in (iq.get("categories") or {}).items():
@@ -131,6 +132,7 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
             "tools": ag.get("avg_tool_calls"),
             "gen": gen or None,
             "pp": pp or None,
+            "step": head.get("agent_step_s"),
             "vram": vram,
             "backend": tr.get("best_backend") or "",
             "cats": cats,
@@ -153,7 +155,7 @@ def _main_table(rows: list[dict]) -> str:
     head = ("<tr><th class='l'>Model</th><th class='l'>kvant</th><th>velikost</th><th>ctx</th>"
             "<th>IQ</th><th>rozmezí</th><th>prošlo</th><th>čas</th>"
             "<th>agentic</th><th>solve</th><th>kroků</th><th>nástrojů</th>"
-            "<th>t/s</th><th>pp t/s</th><th>VRAM</th><th class='l'>backend</th></tr>")
+            "<th>t/s</th><th>pp t/s</th><th>krok agenta</th><th>paměť GPU</th><th class='l'>backend</th></tr>")
     body = []
     for r in rows:
         iq_cls = "hi" if r["iq"] and r["iq"] >= best_iq else ""
@@ -174,6 +176,7 @@ def _main_table(rows: list[dict]) -> str:
             f"<td class='dim'>{_n(r['tools'], '{:.1f}')}</td>"
             f"<td class='{gen_cls}'>{_n(r['gen'], '{:.0f}')}</td>"
             f"<td class='dim'>{_n(r['pp'], '{:.0f}')}</td>"
+            f"<td class='dim'>{_n(r['step'], '{:.1f} s')}</td>"
             f"<td class='dim'>{_n(r['vram'] / 1024 if r['vram'] else None, '{:.1f} GB')}</td>"
             f"<td class='name dim'>{r['backend']}</td></tr>"
         )
@@ -214,6 +217,7 @@ def public_models() -> HTMLResponse:
         + ("<h2>IQ test po kategoriích</h2>" + _cat_table(rows, cats) if cats else "")
         + "<p class='note'>Skóre je poslední výsledek na model, ne průměr přes historii. "
           "<b>rozmezí</b> je 95% interval skóre, <b>solve</b> podíl vyřešených úloh s nástroji, "
-          "<b>t/s</b> generování a <b>pp t/s</b> zpracování promptu, obojí nejlepší naměřené.</p>"
+          "<b>t/s</b> generování a <b>pp t/s</b> zpracování promptu, <b>krok agenta</b> čekání na další krok "
+          "(128 tokenů) v rozhovoru o 30K tokenech.</p>"
     )
     return HTMLResponse(page, headers={"Cache-Control": "public, max-age=60"})
