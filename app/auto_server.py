@@ -140,16 +140,17 @@ async def proxy(request: Request, path: str):
         try:
             r = await _send_watched(request, model, json.dumps({**data, "model": model}).encode())
         except BaseException as exc:
-            chooser.done(model, isinstance(exc, httpx.HTTPError), cid)
+            chooser.done(model, auto.RESTART_S if isinstance(exc, httpx.HTTPError) else 0, cid)
             if not isinstance(exc, httpx.HTTPError):
                 raise
             log.warning("auto: %s did not answer: %r", model, exc)
         else:
             if r.status_code not in LOAD_ERRORS:
+                chooser.answered(model)
                 log.info("%s -> %s%s", name, model, f" ({cid[:8]})" if cid else "")
                 return _reply(r, model, lambda: chooser.done(model, cid=cid))
             text = (await r.aread())[:300]
             await r.aclose()
-            chooser.done(model, True, cid)
+            chooser.done(model, auto.COOLDOWN_S, cid)
             log.warning("auto: %s answered %s: %r", model, r.status_code, text)
         tried += (model,)

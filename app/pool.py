@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 
 from . import auto
 
+log = logging.getLogger("uvicorn.error")
 KEEP_S = 900          # llama-swap unloads an idle model after this time, the cache goes with it
 WARM_S = 45           # an agent between two turns still counts as load
 MOVE_GAP_S = 180      # at least this long between two moves of one conversation
@@ -26,7 +28,7 @@ def speeds(model_id: str) -> dict:
     from . import registry, speedtest
     out = dict(FALLBACK)
     try:
-        h = ((registry.get(model_id).test_results or {}).get("speed") or {}).get("headline") or {}
+        h = (speedtest.latest(registry.get(model_id)) or {}).get("headline") or {}
         for k, src in (("c1", "c1_decode"), ("conc", "conc_agg_decode"), ("prefill", "prefill_tps")):
             if h.get(src):
                 out[k] = float(h[src])
@@ -37,7 +39,7 @@ def speeds(model_id: str) -> dict:
             if hit.isdigit():
                 out[k] = int(hit)
     except Exception:  # an unmeasured model gets the fallback numbers
-        pass
+        log.exception("no speed numbers for %s", model_id)
     return out
 
 

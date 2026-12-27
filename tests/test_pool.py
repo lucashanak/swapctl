@@ -58,3 +58,12 @@ def test_conversation_id():
     m = [{"role": "user", "content": "x"}]
     assert pool.conversation({}, {"messages": m}) == pool.conversation({}, {"messages": m + [{"role": "assistant", "content": "y"}]})
     assert pool.conversation({}, {"messages": m}) != pool.conversation({}, {"messages": [{"role": "user", "content": "z"}]})
+
+
+def test_speeds_come_from_the_last_speed_test(monkeypatch):
+    run = {"version": 2, "headline": {"c1_decode": 316.1, "conc_agg_decode": 336.9, "prefill_tps": 6339}}
+    monkeypatch.setattr("app.speedtest.runs_of", lambda rec: [run])
+    monkeypatch.setattr("app.registry.get", lambda m: None)
+    monkeypatch.setattr(auto, "models", lambda: {"m": {"cmd": "serve.sh -np 4 --kv-pool-tokens 237568"}})
+    s = pool.speeds("m")
+    assert (s["c1"], s["conc"], s["prefill"], s["slots"], s["hot"]) == (316.1, 336.9, 6339, 4, 237568)

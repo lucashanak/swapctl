@@ -26,7 +26,8 @@ SLOTS = ("primary", "secondary", "third")
 DEFAULTS = {"primary": "", "secondary": "", "third": "", "back_minutes": 5, "pool_first": "", "pool_second": ""}
 POOL = "pool"                                   # see app.pool; may stand in a slot like a real model
 BUSY_PERCENT = 20
-COOLDOWN_S = 300                                 # a model that failed to answer is left out this long
+COOLDOWN_S = 300                                 # a model that failed to load is left out this long
+RESTART_S = 20                                   # its llama-swap did not answer, probably a restart
 
 
 def get_settings() -> dict:
@@ -296,7 +297,11 @@ class Chooser:
             self.save(m, why)
             return m, why
 
-    def done(self, model_id: str, failed: bool = False, cid: str = "") -> None:
+    def answered(self, model_id: str) -> None:
+        self.failed.pop(model_id, None)
+
+    def done(self, model_id: str, failed: float = 0, cid: str = "") -> None:
+        """`failed`: seconds to leave the model out."""
         with self.lock:
             self.active -= 1
             self.per_model[model_id] = max(0, self.per_model.get(model_id, 0) - 1)
@@ -304,7 +309,7 @@ class Chooser:
                 self.pool.done(cid, time.monotonic())
             self.last_used = time.monotonic()
             if failed:
-                self.failed[model_id] = time.monotonic() + COOLDOWN_S
+                self.failed[model_id] = time.monotonic() + failed
 
     def save(self, model_id: str, why: dict) -> None:
         try:

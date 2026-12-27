@@ -188,3 +188,13 @@ def test_missing_card(monkeypatch):
     assert set(auto.missing()) == {"dgpu"}
     monkeypatch.setattr(auto.gpus, "cards", lambda: [{"integrated": True}, {"integrated": False}])
     assert auto.missing() == {}
+
+
+def test_a_model_that_answers_again_counts_as_healthy(env, client):
+    auto.set_settings(pool_first="xtx", pool_second="ig")
+    auto_server.chooser.failed["xtx"] = 1e12
+    env.held = {"igpu": "w"}
+    h = {"x-claude-code-session-id": "one"}
+    assert client.post("/v1/messages", json={"model": "pool"}, headers=h).text == "data: xtx"
+    env.held = {}
+    assert client.post("/v1/messages", json={"model": "pool"}, headers=h).text == "data: xtx"
