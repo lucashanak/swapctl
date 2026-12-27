@@ -803,7 +803,7 @@ def headline(rows: list[dict], records: list[dict]) -> dict:
 
 
 # Differences between two runs of an unchanged engine stay below these (percent).
-_NOISE = {"c1_decode": 4, "prefill": 4, "conc": 6, "agent": 10}
+_NOISE = {"c1_decode": 4, "prefill": 4, "conc": 6, "agent": 15}
 
 
 def compare(run: dict, runs: list[dict]) -> dict:
@@ -859,6 +859,28 @@ def _unload(base: str, model_id: str) -> bool:
             return True
         time.sleep(1)
     return False
+
+
+def free_discrete_card(model_id: str) -> list[str]:
+    """Unload split models before a model of the discrete card loads. A split is
+    served by the main llama-swap, which knows nothing of the card's own instance,
+    so nobody else makes room and the load would fail. -> models unloaded"""
+    from . import gpus, swap_config, system
+
+    try:
+        blocks = swap_config.all_models()
+    except SwapctlError:  # no readable config: the load itself will say so
+        return []
+    if swap_config.device_of(blocks.get(model_id) or {}) != "dgpu":
+        return []
+    gone = [m for m, b in blocks.items()
+            if swap_config.device_of(b) == "both" and _unload(system.endpoint_for(m).rstrip("/"), m)]
+    card = next((c for c in gpus.cards() if not c["integrated"]), None) if gone else None
+    for _ in range(90 if card else 0):  # the memory is free only when the process has ended
+        if (_read_num(str(card["dev"]) + "/mem_info_vram_used", 2 ** 30) or 0) < 1.5:
+            break
+        time.sleep(1)
+    return gone
 
 
 def _engine(model_id: str) -> dict:
@@ -949,6 +971,7 @@ def run(model_id: str, preset: str = "quick",
         started_at = _now_iso()
         engine = _engine(model_id)
         report("unloading for an idle reading", advance=False)
+        free_discrete_card(model_id)
         _unload(base, model_id)
         running = _running(base)
         cold = model_id not in running  # also true when it was not loaded to begin with
@@ -1058,7 +1081,10 @@ def run(model_id: str, preset: str = "quick",
             samples = sensors.stop()
             others_after = [m for m in _running(base) if m != model_id]
 
-    cards = sensors.used_cards()
+    # A model on the discrete card may park cold data in system RAM through the
+    # other card, so the configured device decides; memory only says what is there.
+    device = swap_config.device_of(entry)
+    cards = [c for c in sensors.used_cards() if device in (c, "both")]
     rows = summarize(records, samples, windows, cards)
     c1 = _good_c1(records)
     thought = sum(r["reasoning_chars"] for r in c1) > sum(r.get("content_chars") or 0 for r in c1)

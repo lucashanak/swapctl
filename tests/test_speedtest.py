@@ -493,3 +493,23 @@ def test_compare_shows_only_real_changes_of_the_same_method():
     assert d["c1_decode_code"]["pct"] == 18 and d["c1_decode_code"]["better"]
     assert d["conc8_ttft"]["pct"] == 40 and not d["conc8_ttft"]["better"]
     assert speedtest.outdated(old) and speedtest.outdated(None) and not speedtest.outdated(a)
+
+
+def test_a_discrete_card_model_is_not_charged_for_the_other_card(fake_engine, monkeypatch):
+    monkeypatch.setattr(speedtest.Sensors, "used_cards", lambda self: ["igpu", "dgpu"])
+    for device, cards in (("dgpu", ["dgpu"]), ("igpu", ["igpu"]), ("both", ["igpu", "dgpu"])):
+        monkeypatch.setattr("app.swap_config.device_of", lambda b, d=device: d)
+        assert speedtest.run("m", "quick")["cards"] == cards
+
+
+def test_a_loaded_split_makes_room_for_a_discrete_card_model(monkeypatch):
+    blocks = {"split": {"cmd": "env GUFO_X_SPLIT=1 gufo"}, "ig": {"cmd": "gufo"},
+              "dg": {"cmd": "env SWAPCTL_DEVICE=dgpu xtx"}}
+    monkeypatch.setattr("app.swap_config.all_models", lambda: blocks)
+    monkeypatch.setattr("app.swap_config._is_dgpu_block", lambda b: "dgpu" in b["cmd"])
+    monkeypatch.setattr("app.gpus.cards", lambda: [])
+    monkeypatch.setattr("app.system.endpoint_for", lambda m: "http://main")
+    asked = []
+    monkeypatch.setattr(speedtest, "_unload", lambda base, m: asked.append(m) or True)
+    assert speedtest.free_discrete_card("dg") == ["split"] and asked == ["split"]
+    assert speedtest.free_discrete_card("ig") == [] and speedtest.free_discrete_card("split") == []

@@ -21,6 +21,7 @@ def lab(monkeypatch):
     monkeypatch.setattr("app.iq3.available", lambda *a: True)
     monkeypatch.setattr("app.iq3.agent_available", lambda *a: False)
     monkeypatch.setattr("app.speedtest.plan", lambda p: None)
+    monkeypatch.setattr("app.speedtest.free_discrete_card", lambda m: [])
     monkeypatch.setattr(tester, "_update_registry", lambda *a, **k: None)
 
     class Lab:

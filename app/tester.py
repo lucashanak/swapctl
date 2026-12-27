@@ -1369,6 +1369,9 @@ def _process_job(job: dict) -> None:
         job["started_at"] = _now()
 
     try:
+        if test_type != "speed":  # the speed test does this itself, once it holds the GPU lock
+            from . import speedtest
+            speedtest.free_discrete_card(model_id)
         if test_type == "speed":
             result = _run_speed(job)
             _update_registry(model_id, "speed", result)
