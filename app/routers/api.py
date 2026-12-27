@@ -1241,6 +1241,46 @@ def nightly_set(
     return JSONResponse(s)
 
 
+@router.post("/auto")
+def auto_set(
+    request: Request,
+    primary: str = Form(""),
+    secondary: str = Form(""),
+    third: str = Form(""),
+    back_minutes: int = Form(5),
+):
+    """The virtual model "auto" (Options): its real models in order of preference."""
+    from .. import auto
+
+    try:
+        s = auto.set_settings(primary=primary, secondary=secondary, third=third, back_minutes=back_minutes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    return JSONResponse(s)
+
+
+@router.post("/pool")
+def pool_set(request: Request, first: str = Form(""), second: str = Form("")):
+    """The virtual model "pool" (Options): one preferred model and one on the other card for the overflow."""
+    from .. import auto
+
+    try:
+        s = auto.set_settings(pool_first=first, pool_second=second)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if _is_htmx(request):
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    return JSONResponse(s)
+
+
+@router.get("/auto")
+def auto_get():
+    from .. import auto
+    return JSONResponse(auto.overview())
+
+
 @router.get("/nightly")
 def nightly_get():
     from .. import nightly

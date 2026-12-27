@@ -1,0 +1,17 @@
+[Unit]
+Description=swapctl virtual model "auto" (proxy in front of llama-swap)
+After=network-online.target llama-swap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/swapctl
+EnvironmentFile=-/etc/swapctl.env
+ExecStart=/opt/swapctl/.venv/bin/python -m uvicorn app.auto_server:app --host 0.0.0.0 --port 8085 --no-access-log --timeout-graceful-shutdown 60
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=75
+
+[Install]
+WantedBy=multi-user.target

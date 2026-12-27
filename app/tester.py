@@ -1580,12 +1580,19 @@ def _next_job() -> dict | None:
     return None
 
 
+def _publish() -> None:
+    """Tell the virtual model "auto" which cards the tests use."""
+    from . import auto
+    auto.publish_tests(list(_running.values()))
+
+
 def _work(job: dict) -> None:
     try:
         _process_job(job)
     finally:
         with _lock:
             _running.pop(job["job_id"], None)
+            _publish()
         _ensure_worker()
 
 
@@ -1601,6 +1608,7 @@ def _ensure_worker() -> None:
                 j["shared"] = True
             job["shared"] = bool(_running)
             _running[job["job_id"]] = job
+            _publish()
         threading.Thread(target=_work, args=(job,), daemon=True).start()
 
 

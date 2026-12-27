@@ -15,6 +15,7 @@ BLOCKS = {"ig": {"cmd": "gufo serve"}, "ig2": {"cmd": "gufo serve", "aliases": [
 
 @pytest.fixture
 def night(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.auto.missing", lambda: {})
     monkeypatch.setattr(nightly, "SETTINGS_FILE", tmp_path / "s.json")
     monkeypatch.setattr(nightly, "STATE_FILE", tmp_path / "st.json")
     for n in ("_jobs", "_running", "_trackers"):
@@ -247,3 +248,9 @@ def test_iq_goes_from_the_fastest_model(night, monkeypatch):
     for m, d in (("ig", 300), ("ig2", 900), ("dg", 100)):
         night.recs[m].test_results = {"iq3": {"quick": True, "duration": d, "total": 39}}
     assert [m for m, k in nightly.missing(nightly.get_settings()) if k == "iq3"] == ["dg", "ig", "ig2"]
+
+
+def test_an_unplugged_card_is_left_out(night, monkeypatch):
+    monkeypatch.setattr("app.auto.missing", lambda: {"dgpu": "gone"})
+    monkeypatch.setattr("app.auto.device", lambda m: "dgpu" if m == "dg" else "igpu")
+    assert "dg" not in {m for m, _ in nightly.missing(nightly.get_settings())}

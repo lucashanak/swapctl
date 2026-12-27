@@ -110,15 +110,16 @@ def _iq_time(r) -> float:
 def missing(s: dict, failures: dict | None = None) -> list[tuple[str, str]]:
     """(model, test type) still to run: speed first, it takes minutes, then every quick IQ test, and only when none is left the full ones.
     IQ tests go from the fastest model to the slowest."""
-    from . import iq3, speedtest, tester
+    from . import auto, iq3, speedtest, tester
 
     failures = failures or {}
+    unplugged = bool(auto.missing())
     quick, full, speed = [], [], []
     short = bool(iq3.quick_ids())
     for r in sorted(_eligible(), key=_iq_time):
         mid, tr, now = r.model_id, r.test_results or {}, tester.engine_sig(r.model_id)
-        if mid in s["skip"]:
-            continue
+        if mid in s["skip"] or (unplugged and auto.device(mid) != "igpu"):
+            continue            # with the eGPU gone its models would only fail and be given up
         todo = None             # answers do not depend on the engine version, so an IQ result stays valid
         if s["iq"] and iq3.available() and (not tr.get("iq3") or tr["iq3"].get("quick")):
             todo = "quick" if short and not tr.get("iq3") else "iq3"

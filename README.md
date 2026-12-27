@@ -71,6 +71,14 @@ graders are not part of this repository: they are read from
 `/var/lib/swapctl/suites/iq3` (`SWAPCTL_IQ3_DIR`), and grading needs `bubblewrap`.
 Without them swapctl falls back to the older test below.
 
+**Virtual model "auto"** (Options, service `swapctl-auto`, port 8085): apps ask for the model `auto` and get
+the first of up to three chosen models whose cards are free. A card is taken while a manual test runs on it,
+while another busy model computes on it, or while somebody holds the GPU lock (`SWAPCTL_SPEED_GPU_LOCK`). The
+lock holder may write `<igpu|dgpu|both|none> <pid> <name>` to `/run/gpu-window`; without it both cards count as taken.
+The virtual model **`pool`** (own section in Options, also selectable as a step of `auto`) spreads several agents over two cards: each conversation (Claude Code session id, else its
+first message) keeps its card and cache and moves only when the other card is clearly faster or its own is taken.
+The answer names the real model. `auto` returns to a better model only after a pause.
+
 The older test (`test_type=intelligence`) ships with swapctl and stays available for
 byte-identity checks between builds (button **IQ=**). It has configurable categories
 (math, reasoning, code, Czech, …). Thinking mode is auto-detected per model (no manual flag needed).

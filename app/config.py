@@ -132,6 +132,7 @@ class Settings:
     # build. Empty = no locking.
     # An integrated-GPU model above this size never loads while a test runs on the discrete card.
     test_share_max_gb: float = field(default_factory=lambda: float(_env("SWAPCTL_TEST_SHARE_MAX_GB", "70")))
+    auto_port: int = field(default_factory=lambda: int(_env("SWAPCTL_AUTO_PORT", "8085")))
     speed_gpu_lock: str = field(default_factory=lambda: _env("SWAPCTL_SPEED_GPU_LOCK", ""))
     speed_build_lock: str = field(default_factory=lambda: _env("SWAPCTL_SPEED_BUILD_LOCK", ""))
     speed_lock_timeout_s: int = field(default_factory=lambda: _env_int("SWAPCTL_SPEED_LOCK_TIMEOUT", 14400))

@@ -1,0 +1,155 @@
+"""Service for the virtual model "auto" (see app.auto): an OpenAI/Anthropic compatible proxy
+in front of llama-swap. Real model names pass through unless development holds their card."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager
+
+import anyio
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
+
+from . import auto, pool
+from .config import settings
+
+log = logging.getLogger("uvicorn.error")
+chooser = auto.Chooser()
+HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive", "upgrade", "te", "trailer",
+       "proxy-authorization", "proxy-authenticate"}
+LOAD_ERRORS = {500, 502, 503, 504}
+WATCH_S = 3.0
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0),
+                                       limits=httpx.Limits(max_connections=None))
+    yield
+    await app.state.http.aclose()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def error(status: int, message: str) -> JSONResponse:
+    return JSONResponse({"error": {"message": message, "type": "server_error" if status >= 500 else "invalid_request_error"}},
+                        status_code=status)
+
+
+@app.get("/v1/models")
+async def list_models(request: Request):
+    r = await request.app.state.http.get(settings.swap_endpoint.rstrip("/") + "/v1/models")
+    data = r.json()
+    s = auto.get_settings()
+    names = [auto.NAME] * any(s[k] for k in auto.SLOTS) + [auto.POOL] * bool(s["pool_first"] or s["pool_second"])
+    data["data"] = [{"id": n, "object": "model", "created": 0, "owned_by": "swapctl"} for n in names] + (data.get("data") or [])
+    return data
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+async def _send(request: Request, model: str, body: bytes) -> httpx.Response:
+    http = request.app.state.http
+    headers = [(k, v) for k, v in request.headers.items() if k.lower() not in HOP]
+    url = auto.endpoint(model) + request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    return await http.send(http.build_request(request.method, url, headers=headers, content=body), stream=True)
+
+
+class _Relay(StreamingResponse):
+    """Always closes the upstream answer, also when the client left before the first byte."""
+    closing = None
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.closing()
+
+
+async def _send_watched(request: Request, model: str, body: bytes) -> httpx.Response:
+    """Like _send, but gives up when the card disappears: its server then hangs instead of failing."""
+    task = asyncio.create_task(_send(request, model, body))
+    cards = auto._split(auto.device(model))
+    try:
+        while not (await asyncio.wait({task}, timeout=WATCH_S))[0]:
+            if cards & set(await run_in_threadpool(auto.missing)):
+                raise httpx.ConnectError("the card is not connected any more")
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+def _reply(r: httpx.Response, model: str, finish) -> StreamingResponse:
+    async def closing():
+        finish()
+        with anyio.CancelScope(shield=True):
+            await r.aclose()
+    headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP}
+    out = _Relay(r.aiter_raw(), status_code=r.status_code, headers=headers | {"x-auto-model": model})
+    out.closing = closing
+    return out
+
+
+@app.post("/v1/{path:path}")
+async def proxy(request: Request, path: str):
+    raw = await request.body()
+    try:
+        data = json.loads(raw)
+        name = data["model"]
+        assert isinstance(name, str)
+    except (ValueError, KeyError, TypeError, AssertionError):
+        return error(400, "the request needs a JSON body with a model name")
+
+    if name not in (auto.NAME, auto.POOL):
+        model = auto.resolve(name)
+        if model not in auto.models():
+            return error(404, f"unknown model: {name}")
+        held = await run_in_threadpool(auto.taken)
+        hit = [f"{c}: {held[c]}" for c in sorted(auto._split(auto.device(model))) if c in held]
+        if hit:
+            return error(503, f"{name} is not available now ({', '.join(hit)})")
+        if name.startswith("xtx/"):
+            raw = json.dumps({**data, "model": model}).encode()
+        try:
+            return _reply(await _send(request, model, raw), model, lambda: None)
+        except httpx.HTTPError as exc:
+            return error(502, f"{model}: {exc or type(exc).__name__}")
+
+    tried: tuple[str, ...] = ()
+    while True:
+        cid = ""
+        model, why = (auto.POOL, {}) if name == auto.POOL else await run_in_threadpool(chooser.pick, tried)
+        if model == auto.POOL:
+            cid = pool.conversation(request.headers, data)
+            model, reason = await run_in_threadpool(chooser.pick_pool, cid, len(raw) // 4, tried)
+            why = {auto.POOL: reason}
+            if reason.startswith("moved"):
+                log.info("pool: %s -> %s, %s", cid[:8], model, reason)
+        if not model:
+            text = "; ".join(f"{m}: {w}" for m, w in why.items()) or "no model is chosen on the Options page"
+            return error(503, f"no model for \"{name}\" is available now ({text})")
+        try:
+            r = await _send_watched(request, model, json.dumps({**data, "model": model}).encode())
+        except BaseException as exc:
+            chooser.done(model, isinstance(exc, httpx.HTTPError), cid)
+            if not isinstance(exc, httpx.HTTPError):
+                raise
+            log.warning("auto: %s did not answer: %r", model, exc)
+        else:
+            if r.status_code not in LOAD_ERRORS:
+                log.info("%s -> %s%s", name, model, f" ({cid[:8]})" if cid else "")
+                return _reply(r, model, lambda: chooser.done(model, cid=cid))
+            text = (await r.aread())[:300]
+            await r.aclose()
+            chooser.done(model, True, cid)
+            log.warning("auto: %s answered %s: %r", model, r.status_code, text)
+        tried += (model,)

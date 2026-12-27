@@ -109,7 +109,16 @@ chmod 700 /var/lib/swapctl
 
 echo "Installing systemd unit ..."
 cp /opt/swapctl/systemd/swapctl.service /etc/systemd/system/swapctl.service
+cp /opt/swapctl/systemd/swapctl-auto.service /etc/systemd/system/swapctl-auto.service
 systemctl daemon-reload
+
+# "auto" carries live answers: restart it only when its own code changed.
+AUTO_SUM="$(cd /opt/swapctl && cat systemd/swapctl-auto.service app/auto.py app/pool.py app/auto_server.py app/swap_config.py app/config.py app/nightly.py app/speedtest.py | sha256sum)"
+if ! systemctl is-active --quiet swapctl-auto || [ "$AUTO_SUM" != "$(cat /var/lib/swapctl/auto.sum 2>/dev/null)" ]; then
+    systemctl enable swapctl-auto
+    systemctl restart swapctl-auto
+    echo "$AUTO_SUM" > /var/lib/swapctl/auto.sum
+fi
 
 echo "Enabling and starting swapctl ..."
 if systemctl is-active --quiet swapctl; then

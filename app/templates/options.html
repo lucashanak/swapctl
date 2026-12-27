@@ -58,6 +58,78 @@
     </div>
   </div>
 
+  {# ── Virtual model "auto" ── #}
+  <div class="bg-slate-800 rounded-lg shadow border border-slate-700 p-4 sm:p-6 mb-4">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="text-sm sm:text-base font-semibold">Virtual model "auto"</h2>
+      <span class="text-[10px] {{ 'text-slate-500' if auto.running else 'text-amber-300' }}">
+        {%- if auto.last %}last used: {{ auto.last }}{% elif auto.running %}waiting for the first request{% else %}no request yet{% endif %}</span>
+    </div>
+    <p class="text-xs text-slate-400 mb-4">
+      Apps use the model name <code class="text-slate-200">auto</code> on port {{ auto.port }} (<code class="text-slate-200">/v1</code>).
+      Each request goes to the first model below whose cards are not taken by development, a test or another busy model.
+    </p>
+    <form hx-post="{{ root_path }}/api/auto" hx-swap="none" class="space-y-3">
+      {% for k, label in [('primary', 'Primary'), ('secondary', 'Secondary'), ('third', 'Third')] %}
+      <label class="flex flex-wrap items-center gap-3 text-sm">
+        <span class="w-24 text-slate-400 text-xs">{{ label }}</span>
+        <select name="{{ k }}" class="min-w-0 flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-1.5 text-sm">
+          <option value="">none</option>
+          {% if auto.pool_first or auto.pool_second %}<option value="pool" {% if auto[k] == 'pool' %}selected{% endif %}>pool (iGPU + discrete GPU, see below)</option>{% endif %}
+          {% for m, card in auto.models.items() %}
+          <option value="{{ m }}" {% if auto[k] == m %}selected{% endif %}>{{ m }} ({{ card }})</option>
+          {% endfor %}
+        </select>
+      </label>
+      {% endfor %}
+      <label class="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+        <span>Return to a better model after</span>
+        <input type="number" name="back_minutes" min="0" max="240" value="{{ auto.back_minutes }}" class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200">
+        <span>minutes without requests</span>
+      </label>
+      <button type="submit" class="px-3 py-1.5 text-xs rounded bg-emerald-700 hover:bg-emerald-600 text-white">Save</button>
+    </form>
+    <div class="mt-4 pt-4 border-t border-slate-700 text-xs text-slate-400">
+      {% for card, name in [('igpu', 'iGPU'), ('dgpu', 'Discrete GPU')] %}
+      <div>{{ name }}: {% if card in auto.taken %}<span class="text-amber-300">{{ auto.taken[card] }}</span>{% else %}<span class="text-emerald-300">free for auto</span>{% endif %}</div>
+      {% endfor %}
+    </div>
+  </div>
+
+  {# ── Virtual model "pool" ── #}
+  <div class="bg-slate-800 rounded-lg shadow border border-slate-700 p-4 sm:p-6 mb-4">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="text-sm sm:text-base font-semibold">Pool</h2>
+      <span class="text-[10px] text-slate-500">{{ auto.agents | length }} conversation(s)</span>
+    </div>
+    <p class="text-xs text-slate-400 mb-4">
+      One model on two cards for several agents at once. Apps use the model name <code class="text-slate-200">pool</code> on
+      port {{ auto.port }}, or choose it above as a step of "auto". Each agent keeps its card and cache; it moves only when the
+      other card is clearly faster or its own is not available.
+    </p>
+    <form hx-post="{{ root_path }}/api/pool" hx-swap="none" class="space-y-3">
+      {% for k, name, label in [('pool_first', 'first', 'Preferred'), ('pool_second', 'second', 'Overflow')] %}
+      <label class="flex flex-wrap items-center gap-3 text-sm">
+        <span class="w-24 text-slate-400 text-xs">{{ label }}</span>
+        <select name="{{ name }}" class="min-w-0 flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-1.5 text-sm">
+          <option value="">none</option>
+          {% for m, card in auto.models.items() if card != 'both cards' %}
+          <option value="{{ m }}" {% if auto[k] == m %}selected{% endif %}>{{ m }} ({{ card }})</option>
+          {% endfor %}
+        </select>
+      </label>
+      {% endfor %}
+      <button type="submit" class="px-3 py-1.5 text-xs rounded bg-emerald-700 hover:bg-emerald-600 text-white">Save</button>
+    </form>
+    {% if auto.agents %}
+    <div class="mt-4 pt-4 border-t border-slate-700 text-xs text-slate-400 font-mono">
+      {% for a in auto.agents %}
+      <div>{{ a.id }} · {{ a.model }} · {{ (a.tokens / 1000) | round | int }}K tokens · {{ a.moves }} moves</div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+
   {# ── Night tests ── #}
   <div class="bg-slate-800 rounded-lg shadow border border-slate-700 p-4 sm:p-6 mb-4">
     <div class="flex items-center justify-between mb-3">
