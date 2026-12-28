@@ -682,7 +682,7 @@ function memSlots(url) {
       {% set small_threshold = 3 * 1024 * 1024 * 1024 %}
       {% set small_count = models | selectattr('size_bytes') | map(attribute='size_bytes') | select('lt', small_threshold) | list | length %}
       {% for m in models %}
-      {% set iq_score = m.intelligence.score if m.intelligence else 0 %}
+      {% set iq_score = m.intelligence.est if m.intelligence else 0 %}
       {% set eff = m.effectivity or 0 %}
       {# Unknown size is not "small": a model with no recorded size (a
          container, a runner swapctl did not install) was hidden as one. #}
@@ -782,14 +782,18 @@ function memSlots(url) {
                     hx-swap="innerHTML"
                     @click="$dispatch('open-iq')"
                     class="cursor-pointer hover:opacity-80 min-h-[28px] min-w-[28px]">
-              <span class="font-mono" data-color="iq">{{ m.intelligence.score }}%</span>{% if m.intelligence.quick %} <span class="text-[10px] text-amber-300">quick</span>{% endif %}
+              {% if m.intelligence.quick -%}
+              <span title="Estimate from the quick test ({{ m.intelligence.passed }}/{{ m.intelligence.total }} = {{ m.intelligence.score }} %). Its questions are easier: models with a full test score {{ m.intelligence.est_gap }} points more on them, so that is taken off. Likely range {{ m.intelligence.est_lo | round | int }}–{{ m.intelligence.est_hi | round | int }} %."><span class="font-mono italic opacity-80" data-color="iq">~{{ m.intelligence.est | round | int }}%</span> <span class="text-[10px] text-slate-500 hidden sm:inline">quick</span></span>
+              {%- else -%}
+              <span class="font-mono" data-color="iq">{{ m.intelligence.score }}%</span>
               <span class="text-[10px] text-slate-500 ml-0.5 hidden sm:inline">{{ m.intelligence.passed }}/{{ m.intelligence.total }}</span>
+              {%- endif %}
             </button>
           {% else %}<span class="text-slate-500">—</span>{% endif %}
         </td>
         <td class="px-2 py-1.5 text-center hidden lg:table-cell">
           {% if m.iq_duration %}
-            <span class="font-mono text-slate-300" data-color="iqdur">{{ m.iq_duration }}s</span>
+            <span class="font-mono text-slate-300" data-color="iqdur"{% if m.intelligence.quick %} title="estimated for the full test"{% endif %}>{{ "~" if m.intelligence.quick }}{{ m.iq_duration }}s</span>
           {% else %}<span class="text-slate-500">—</span>{% endif %}
         </td>
         <td class="px-2 py-1.5 text-center hidden lg:table-cell">
@@ -1280,7 +1284,7 @@ function sortTestTable() {
 {% set iq3_cats = ["reasoning", "code", "repair", "longctx", "format", "czech"] %}
 <div id="iq3-board" class="mt-4 sm:mt-6 bg-slate-800 rounded-lg shadow overflow-x-auto">
   <div class="px-3 py-2 text-sm text-slate-200">IQ results
-    <span class="text-xs text-slate-400">117 questions, graded by a program; "quick" is a first estimate from {{ iq3_quick or 39 }} of them. "vs best" compares the same questions: below 0.05 the difference is real, otherwise it can be chance. Tested models: {{ iq3_board | length }}.</span>
+    <span class="text-xs text-slate-400">117 questions, graded by a program; "~" is an estimate from the quick test ({{ iq3_quick or 39 }} of them), brought to the scale of the full one. "vs best" compares the same questions: below 0.05 the difference is real, otherwise it can be chance. Tested models: {{ iq3_board | length }}.</span>
   </div>
   <table class="w-full min-w-max text-xs">
     <thead class="text-left text-slate-400 text-[10px] uppercase bg-slate-900/50">
@@ -1303,8 +1307,8 @@ function sortTestTable() {
       {% for r in iq3_board %}
       <tr>
         <td class="px-2 py-1.5 font-mono whitespace-nowrap">{{ r.model_id }}{% if r.quick %} <span class="font-sans text-[10px] text-amber-300" title="Estimate from {{ r.total }} questions; Finish adds the rest">quick</span>{% endif %}</td>
-        <td class="px-2 py-1.5 text-center font-mono font-semibold text-slate-100" title="{{ r.passed }}/{{ r.total }}">{{ r.score }}%</td>
-        <td class="px-2 py-1.5 text-center font-mono text-slate-400">{{ r.lo | round | int }}–{{ r.hi | round | int }}</td>
+        <td class="px-2 py-1.5 text-center font-mono font-semibold text-slate-100" title="{{ r.passed }}/{{ r.total }} = {{ r.score }} %">{% if r.quick %}<span class="italic font-normal text-slate-300">~{{ r.est | round | int }}%</span>{% else %}{{ r.score }}%{% endif %}</td>
+        <td class="px-2 py-1.5 text-center font-mono text-slate-400">{{ r.est_lo | round | int }}–{{ r.est_hi | round | int }}</td>
         <td class="px-2 py-1.5 text-center font-mono">
           {% if r.is_best %}<span class="text-emerald-400">best</span>
           {% elif not r.comparable %}<span class="text-slate-500" title="Tested on an older set of questions">other set</span>

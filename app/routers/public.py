@@ -95,9 +95,10 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
     rows: list[dict] = []
     seen_cats: set[str] = set()
 
+    iqs = iq3.on_full_scale({r.model_id: iq3.current(r.test_results) for r in records})
     for r in records:
         tr = r.test_results or {}
-        iq = iq3.current(tr)
+        iq = iqs[r.model_id]
         ag = iq3.current_agent(tr)
         if not iq.get("score") and not ag.get("score"):
             continue
@@ -119,12 +120,12 @@ def _rows() -> tuple[list[dict], int, list[tuple[str, str]]]:
             "quant": r.quant or "",
             "gb": (r.size_bytes or 0) / 1073741824,
             "ctx": r.ctx_size or None,
-            "iq": iq.get("score"),
-            "range": (iq["lo"], iq["hi"]) if iq.get("lo") is not None else None,
+            "iq": iq.get("est"),
+            "range": (iq["est_lo"], iq["est_hi"]) if iq.get("est_lo") is not None else None,
             "passed": iq.get("passed"),
             "quick": bool(iq.get("quick")),
             "total": iq.get("total"),
-            "iq_dur": iq_duration(iq),
+            "iq_dur": iq.get("est_dur"),
             "degraded": bool(iq.get("degraded")),
             "ag": ag.get("score"),
             "solve": ag.get("solve_rate", ag.get("score")),
@@ -162,7 +163,7 @@ def _main_table(rows: list[dict]) -> str:
         ag_cls = "hi" if r["ag"] and r["ag"] >= best_ag else ("lo" if r["ag"] == 0 else "")
         gen_cls = "hi" if r["gen"] and r["gen"] >= best_gen else ""
         body.append(
-            f"<tr><td class='name'>{r['id']}{' (rychlý test)' if r['quick'] else ''}</td>"
+            f"<tr><td class='name'>{r['id']}{' (odhad z rychlého testu)' if r['quick'] else ''}</td>"
             f"<td class='name dim'>{r['quant']}</td>"
             f"<td>{_n(r['gb'], '{:.0f} GB')}</td>"
             f"<td class='dim'>{_n(r['ctx'] / 1024 if r['ctx'] else None, '{:.0f}k')}</td>"

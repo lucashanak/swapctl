@@ -985,13 +985,14 @@ def test_export():
     records = registry.list_all()
 
     rows = []
+    iqs = iq3.on_full_scale({r.model_id: iq3.current(r.test_results) for r in records})
     for r in records:
         tr = r.test_results or {}
         sp = speedtest.latest(r) or {}
         head = sp.get("headline") or {}
         best_speed = head.get("c1_decode") or 0
         conc_agg = head.get("conc_agg_decode") or ""
-        iq = iq3.current(tr)
+        iq = iqs[r.model_id]
         iq_score = (iq.get("score", 0) if isinstance(iq, dict) else 0) or 0
         iq_passed = iq.get("passed", "") if isinstance(iq, dict) else ""
         iq_total = iq.get("total", "") if isinstance(iq, dict) else ""
@@ -1004,13 +1005,13 @@ def test_export():
             "speed": best_speed, "conc_agg": conc_agg, "prefill": head.get("prefill_tps") or "",
             "agent_step": head.get("agent_step_s") or "", "speed_version": (sp.get("version") or 1) if sp else "", "speed_preset": sp.get("preset") or "",
             "iq_score": iq_score, "iq_passed": iq_passed, "iq_total": iq_total,
-            "iq_dur": iq_dur, "cat_scores": cat_scores,
+            "iq_dur": iq_dur, "est": iq.get("est") or 0, "est_dur": iq.get("est_dur") or 0, "cat_scores": cat_scores,
         })
 
     speeds = [r["speed"] for r in rows if r["speed"] > 0]
     spd_lo, spd_hi = (min(speeds), max(speeds)) if speeds else (0, 0)
     spd_rng = spd_hi - spd_lo if spd_hi > spd_lo else 1
-    durs = [r["iq_dur"] for r in rows if r["iq_dur"] > 0]
+    durs = [r["est_dur"] for r in rows if r["est_dur"] > 0]
     dur_lo, dur_hi = (min(durs), max(durs)) if durs else (0, 0)
     dur_rng = dur_hi - dur_lo if dur_hi > dur_lo else 1
 
@@ -1019,9 +1020,9 @@ def test_export():
     w.writerow(["model", "size_gb", "quant", "c1_decode_t/s", "prefill_t/s", "agent_step_s", "conc_agg_t/s", "speed_preset",
                 "speed_method",
                 "iq_score", "iq_passed", "iq_total", "iq_time_s",
-                "eff"] + [f"iq_{c}" for c in categories])
+                "eff"] + [f"iq_{c}" for c in categories] + ["iq_full_scale"])
     for r in sorted(rows, key=lambda r: r["model_id"]):
-        dur, spd, iq = r["iq_dur"], r["speed"], r["iq_score"]
+        dur, spd, iq = r["est_dur"], r["speed"], r["est"]
         if dur and dur > 0:
             speed_pct = round((1 - (dur - dur_lo) / dur_rng) * 100, 1)
         elif spd > 0:
@@ -1033,7 +1034,7 @@ def test_export():
                     r["speed"] or "", r["prefill"], r["agent_step"], r["conc_agg"], r["speed_preset"],
                     r["speed_version"],
                     r["iq_score"] or "", r["iq_passed"], r["iq_total"],
-                    r["iq_dur"] or "", eff] + r["cat_scores"])
+                    r["iq_dur"] or "", eff] + r["cat_scores"] + [r["est"] or ""])
     return Response(
         content=buf.getvalue(),
         media_type="text/csv",

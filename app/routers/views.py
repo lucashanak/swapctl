@@ -495,10 +495,11 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
     except Exception:
         on_xtx = set()
     models = []
+    iqs = iq3.on_full_scale({r.model_id: iq3.current(r.test_results) for r in records})
     for r in records:
         tr = r.test_results or {}
-        iq = iq3.current(tr)
-        iq_dur = iq_duration(iq) if iq else None
+        iq = iqs[r.model_id]
+        iq_dur = iq.get("est_dur")
         latest = latest_map.get(r.repo_id) if r.repo_id else None
         installed_lm = r.hf_last_modified
 
@@ -582,11 +583,10 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
 
     def _test_iq(m):
         iq = m.get("intelligence")
-        return (iq.get("score", 0) if isinstance(iq, dict) else 0) if iq else 0
+        return (iq.get("est") or 0) if iq else 0
 
     def _test_iq_duration(m):
-        iq = m.get("intelligence")
-        return iq_duration(iq) if iq else None
+        return m["iq_duration"]
 
     _add_effectivity(models, _test_best_speed, _test_iq, _test_iq_duration)
     models.sort(key=lambda m: m["model_id"])

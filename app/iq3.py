@@ -342,9 +342,34 @@ def mcnemar(a: dict[str, int], b: dict[str, int]) -> tuple[int, int, float]:
     return x, y, min(1.0, 2 * sum(math.comb(n, i) for i in range(min(x, y) + 1)) / 2 ** n)
 
 
+def on_full_scale(results: dict[str, dict]) -> dict[str, dict]:
+    """The results with est, est_lo, est_hi and est_dur, which compare across full and quick tests.
+
+    The quick questions are easier than the whole set. Every full test contains them, so the mean
+    difference there is taken off the quick scores; the time grows with the number of questions."""
+    from .tester import iq_duration
+
+    full = [r for r in results.values() if r and not r.get("quick") and r.get("outcomes")]
+    ids = quick_ids()
+    gaps = [100 * sum(r["outcomes"][i] for i in ids) / len(ids) - r["score"]
+            for r in full if ids and ids <= r["outcomes"].keys()]
+    gap = statistics.mean(gaps) if len(gaps) >= 3 else 0.0
+    total = max((r["total"] for r in full), default=117)
+    out = {}
+    for mid, r in results.items():
+        quick, dur = bool(r.get("quick")), iq_duration(r)
+        est = {"est" + k: r.get(src) for k, src in (("", "score"), ("_lo", "lo"), ("_hi", "hi"))}
+        if quick:
+            est = {k: None if v is None else round(max(0.0, v - gap), 1) for k, v in est.items()}
+            if dur and r.get("total"):
+                dur = round(dur * total / r["total"])
+        out[mid] = {**r, **est, "est_dur": dur, "est_gap": round(gap, 1)} if r else r
+    return out
+
+
 def board(results: dict[str, dict]) -> list[dict]:
     """Models best first, each with its paired comparison to the best one on the same form."""
-    order = sorted(results.items(), key=lambda kv: (-kv[1]["score"], kv[1].get("avg_tokens") or 0))
+    order = sorted(results.items(), key=lambda kv: (-kv[1].get("est", kv[1]["score"]), kv[1].get("avg_tokens") or 0))
     full = [kv for kv in order if not kv[1].get("quick")]
     if not order:
         return []
