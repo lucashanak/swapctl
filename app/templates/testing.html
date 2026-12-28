@@ -665,7 +665,7 @@ function memSlots(url) {
       <tr>
         <th class="px-2 sm:px-3 py-2 cursor-pointer select-none hover:text-slate-200" @click="sort('model')">Model <span x-text="indicator('model')"></span></th>
         <th class="px-2 py-2 hidden md:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('size')">Size <span x-text="indicator('size')"></span></th>
-        <th class="px-2 py-2 hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('vram')">VRAM <span x-text="indicator('vram')"></span></th>
+        <th class="px-2 py-2 hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('vram')" title="memory in use: system RAM (iGPU) + discrete card (blue)">Memory <span x-text="indicator('vram')"></span></th>
         <th class="px-2 py-2 hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('ctx')">Ctx <span x-text="indicator('ctx')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-center cursor-pointer select-none hover:text-slate-200" @click="sort('speed')"><span class="hidden sm:inline">Speed</span><span class="sm:hidden">Spd</span> <span x-text="indicator('speed')"></span></th>
         <th class="px-1.5 sm:px-2 py-2 text-center hidden lg:table-cell cursor-pointer select-none hover:text-slate-200" @click="sort('prefill')" title="prompt tokens read per second (speed test, 31K prompt)">Prefill <span x-text="indicator('prefill')"></span></th>
@@ -721,8 +721,9 @@ function memSlots(url) {
           {% if m.size_bytes %}{{ (m.size_bytes / 1024 / 1024 / 1024) | round(1) }}G{% else %}-{% endif %}
         </td>
         <td class="px-2 py-1.5 hidden lg:table-cell font-mono whitespace-nowrap
-          {% if m.vram_mb and m.vram_mb > 98304 %}text-rose-400{% elif m.vram_mb and m.vram_mb > 81920 %}text-amber-300{% elif m.vram_mb %}text-emerald-300{% else %}text-slate-500{% endif %}">
-          {% if m.vram_mb %}{{ (m.vram_mb / 1024) | round(1) }}G{% else %}-{% endif %}
+          {% if m.mem.ram > 96 %}text-rose-400{% elif m.mem.ram > 80 %}text-amber-300{% elif m.mem.total %}text-emerald-300{% else %}text-slate-500{% endif %}{% if not m.mem.measured %} italic opacity-70{% endif %}"
+            title="{% if not m.mem.total %}not measured yet{% else %}{{ 'measured in the speed test' if m.mem.measured else 'estimated from the file, no speed test yet' }}: {{ m.mem.ram }} GiB system RAM (iGPU){% if m.mem.vram %} + {{ m.mem.vram }} GiB on the discrete card{% endif %}{% endif %}">
+          {% if m.mem.total %}{{ "~" if not m.mem.measured }}{% if m.mem.ram %}{{ m.mem.ram }}G{% endif %}{% if m.mem.vram %}{% if m.mem.ram %} + {% endif %}<span class="text-sky-300">{{ m.mem.vram }}G</span>{% endif %}{% else %}-{% endif %}
         </td>
         <td class="px-2 py-1.5 text-slate-300 whitespace-nowrap hidden lg:table-cell">
           {{ m.ctx_size or '-' }}{% if m.max_ctx %}<span class="text-slate-500">/{{ m.max_ctx }}</span>{% endif %}

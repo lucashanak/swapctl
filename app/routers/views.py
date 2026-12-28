@@ -426,6 +426,16 @@ def job_progress(request: Request, job_id: str) -> HTMLResponse:
     )
 
 
+def _memory(head: dict | None, estimate_mb: float | None, device: str) -> dict:
+    """GiB in system RAM (the iGPU's memory) and on the discrete card: measured by the last speed
+    test, else estimated from the GGUF file."""
+    ram, vram = (head or {}).get("ram_gib") or 0, (head or {}).get("vram_gib") or 0
+    known = bool(ram or vram)
+    if not known and estimate_mb:
+        ram, vram = (0, estimate_mb / 1024) if device == "dgpu" else (estimate_mb / 1024, 0)
+    return {"ram": round(ram, 1), "vram": round(vram, 1), "total": round(ram + vram, 1), "measured": known}
+
+
 _HELPER = re.compile(r"embed|bge-|rerank|whisper|(^|[-_/])(asr|tts|ocr|xtts)([-_.]|$)", re.I)
 
 
@@ -592,10 +602,10 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
 
     snap_vram = snap.get("vram") or {}
     for m in models:
-        v = snap_vram.get(m["model_id"])
-        if v:
-            m["vram_mb"] = v.get("vram_mb")
-            m["vram_estimates"] = v.get("vram_estimates")
+        v = snap_vram.get(m["model_id"]) or {}
+        m["mem"] = _memory((m["speed"] or {}).get("headline"), v.get("vram_mb"), m["device"])
+        m["vram_mb"] = round(m["mem"]["total"] * 1024)
+        m["vram_estimates"] = v.get("vram_estimates")
 
     def _test_best_speed(m):
         return m.get("best_speed") or 0
