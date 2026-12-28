@@ -241,7 +241,7 @@
           <span class="text-[10px] px-1.5 py-0.5 rounded font-mono" :class="s.busy ? 'bg-amber-600 text-white' : 'bg-slate-700 text-slate-400'"
                 :title="slotTip(s)" x-text="slotLabel(m.model_id, s)"></span>
         </template>
-        <template x-if="m.slots.length === 0 && m.kind === 'slots'"><span class="text-[10px] text-slate-500">slots unavailable</span></template>
+        <template x-if="m.slots.length === 0 && (m.kind === 'slots' || m.kind === 'crucible')"><span class="text-[10px] text-slate-500">slots unavailable</span></template>
       </span>
     </div>
   </template>
@@ -261,7 +261,7 @@
 function memSlots(url) {
   return {
     d: window.__memSlots || null,
-    prev: null, rates: {}, slotRates: {},
+    prev: null, rates: {}, slotRates: {}, lateCounter: {},
     colors: ['bg-sky-500', 'bg-emerald-500', 'bg-fuchsia-500', 'bg-amber-500', 'bg-indigo-500', 'bg-rose-500', 'bg-teal-500', 'bg-lime-500'],
     init() {
       const load = () => fetch(url, {headers: {Accept: 'application/json'}})
@@ -288,14 +288,33 @@ function memSlots(url) {
           }
           for (const [k, s] of Object.entries(cur.slots)) {
             const p = this.prev.slots[k];
-            if (s.busy && p && p.busy && s.decoded != null && p.decoded != null && s.decoded >= p.decoded)
+            if (s.rate) slotRates[k] = s.rate;  // the engine reports it itself
+            else if (s.busy && p && p.busy && s.decoded != null && p.decoded != null && s.decoded >= p.decoded)
               slotRates[k] = Math.round((s.decoded - p.decoded) / dt);
             else if (s.phase === 'decoding' && p && p.phase === 'decoding' && s.used != null && p.used != null && s.used >= p.used)
               slotRates[k] = Math.round((s.used - p.used) / dt);
           }
+          // llama.cpp adds a prompt to its counter only when it is done; its slot shows the progress
+          for (const m of j.models || []) {
+            if (m.rates) continue;
+            const met = m.metrics || {}, pm = this.prev.models[m.model_id] || {};
+            const grown = (m.slots || []).map(s => [s, this.prev.slots[m.model_id + '#' + s.id]])
+              .filter(([s, p]) => p && p.busy && s.busy && s.prompt >= p.prompt && s.processed > p.processed)
+              .reduce((a, [s, p]) => a + s.processed - p.processed, 0);
+            if (grown && met.prompt_total === pm.prompt_total) this.lateCounter[m.model_id] = true;
+            if (this.lateCounter[m.model_id]) rates[m.model_id].prefill = Math.round(grown / dt);
+            const dec = (m.slots || []).reduce((a, s) => a + (slotRates[m.model_id + '#' + s.id] || 0), 0);
+            if (dec && met.decoded_total === pm.decoded_total) this.lateCounter[m.model_id + '/d'] = true;
+            if (this.lateCounter[m.model_id + '/d']) rates[m.model_id].decode = dec;
+          }
           // no /metrics: the model's rate is the sum of its streams
           for (const m of j.models || []) {
+            if (m.rates) { rates[m.model_id] = m.rates; continue; }
             if (m.metrics && m.metrics.decoded_total != null) continue;
+            // xtx engine: the slot grows by the prompt while it prefills
+            const pp = (m.slots || []).map(s => [s, this.prev.slots[m.model_id + '#' + s.id]])
+              .filter(([s, p]) => p && p.phase === 'prefilling' && s.busy && s.used > p.used).map(([s, p]) => s.used - p.used);
+            if (pp.length) rates[m.model_id].prefill = Math.round(pp.reduce((a, b) => a + b, 0) / dt);
             const v = (m.slots || []).map(s => slotRates[m.model_id + '#' + s.id]).filter(x => x != null);
             if (v.length) rates[m.model_id].decode = v.reduce((a, b) => a + b, 0);
           }

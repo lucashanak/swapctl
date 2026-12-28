@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from . import log_live
 from .config import settings
 
 UPSTREAM_TIMEOUT_S = 1.0
@@ -126,6 +127,8 @@ def parse_slots(data: object) -> list[dict]:
             "phase": s.get("state") if isinstance(s.get("state"), str) else None,
             "used": s.get("n_ctx_used"),
             "queued": s.get("n_queued"),
+            "rate": round(s["tg_tps"]) if isinstance(s.get("tg_tps"), (int, float)) and s["tg_tps"] > 0
+                    and s.get("is_processing") else None,
         })
     return out
 
@@ -205,6 +208,8 @@ def process_memory(pid: int) -> tuple[int | None, str]:
 def _kind(cmd: str) -> str:
     if "flm serve" in cmd:
         return "npu"
+    if "/opt/crucible" in cmd:
+        return "crucible"
     # "/opt/xtx/" and not "xtx": every discrete-card command goes through xtx-ram-gate
     if "gufo" in cmd or "llama-server" in cmd or "crimson-server" in cmd or "/opt/xtx/" in cmd:
         return "slots"
@@ -239,6 +244,10 @@ async def _metrics_for(client: httpx.AsyncClient, model_id: str, base: str | Non
 
 async def _no_slots() -> list[dict]:
     return []
+
+
+async def _nothing() -> None:
+    return None
 
 
 async def _no_metrics() -> dict[str, float]:
@@ -336,17 +345,25 @@ async def collect() -> dict:
                             and isinstance(r.get("model"), str) and r.get("state") in (None, "ready")]
             except (httpx.HTTPError, ValueError, AttributeError):
                 pass
-        slot_kind = [_kind(r.get("cmd") or "") == "slots" for r in running]
-        mems, slots, metrics = await asyncio.gather(
+        kinds = [_kind(r.get("cmd") or "") for r in running]
+        slot_kind = [k == "slots" for k in kinds]
+        mems, slots, metrics, crucible = await asyncio.gather(
             asyncio.gather(*(asyncio.to_thread(_memory_for, r.get("proxy") or "") for r in running)),
             asyncio.gather(*(_slots_for(client, r["model"], r["_base"]) if k else _no_slots()
                              for r, k in zip(running, slot_kind))),
             asyncio.gather(*(_metrics_for(client, r["model"], r["_base"]) if k else _no_metrics()
                              for r, k in zip(running, slot_kind))),
+            asyncio.gather(*(log_live.collect(client, r["model"], r["_base"]) if k == "crucible" else _nothing()
+                             for r, k in zip(running, kinds))),
         )
     igpu_pci = next((p["pci"] for p in pools if p["integrated"]), None)
     models = []
-    for r, (devs, rss), sl, met in zip(running, mems, slots, metrics):
+    for r, (devs, rss), sl, met, cru in zip(running, mems, slots, metrics, crucible):
+        rates = None
+        if cru is not None:
+            sl, met, rates = cru
+        elif "--embeddings" in (r.get("cmd") or ""):
+            rates = log_live.embedding_rates(r["model"], r["_base"])
         on_card, host = device_usage(devs, cards)
         on_card = {k: v for k, v in on_card.items() if v >= _MIB * 64}  # drop idle contexts
         models.append({
@@ -362,6 +379,7 @@ async def collect() -> dict:
             "source": "fdinfo" if devs else ("rss" if rss else ""),
             "slots": sl,
             "metrics": met,
+            "rates": rates,  # measured by the server; None = the page derives them
         })
     gpus_out = []
     for p in pools:
