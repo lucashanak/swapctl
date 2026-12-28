@@ -543,14 +543,15 @@ def _log_lint(model_id: str, path: Path | None) -> None:
 
 
 def remove_model(model_id: str, path: Path | None = None) -> None:
-    """Pop a model block by id and rebuild matrix. No-op if absent."""
+    """Pop a model block and what the matrix says about it. No-op if absent.
+
+    The rest of the matrix stays: rebuilding it here replaced hand-written sets by generated ones."""
     data = load(path)
     models = data.get("models")
     if isinstance(models, CommentedMap) and model_id in models:
         del models[model_id]
         _purge_matrix_refs(data, model_id)
         save(data, path)
-        rebuild_matrix(path=path)
 
 
 def _purge_matrix_refs(data: dict, model_id: str) -> None:
