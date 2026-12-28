@@ -45,7 +45,7 @@
     {% if m.hf_last_modified %}
       {{ m.hf_last_modified[:10] if m.hf_last_modified is string else m.hf_last_modified.strftime('%Y-%m-%d') }}
       {% if m.update_available %}
-        <span class="ml-0.5 text-[9px] px-1 py-0.5 rounded bg-amber-900/60 text-amber-200" title="HF latest: {{ m.latest_modified[:10] }}">&uarr;</span>
+        <span class="ml-0.5 text-[9px] px-1 py-0.5 rounded bg-amber-900/60 text-amber-200" title="New files on Hugging Face">&uarr;</span>
       {% endif %}
     {% else %}-{% endif %}
   </td>
@@ -83,7 +83,7 @@
               class="px-1.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-300" title="Edit settings">
         &#9998;
       </button>
-      {% if m.repo_id %}
+      {% if m.repo_id and not m.update_blocked %}
       <button type="button" hx-post="{{ root_path }}/api/update/{{ m.model_id }}" hx-swap="none"
               class="px-1.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-100" title="Update from HF">
         &uarr;

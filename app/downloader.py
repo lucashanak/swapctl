@@ -13,7 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import ConfigError, DownloadError, SwapctlError
-from . import hf_client, registry, swap_config, system
+from . import auto_update, hf_client, model_updates, registry, swap_config, system
 from .bootstrap import _extract_quant
 from .config import settings
 from .validation import (
@@ -127,6 +127,18 @@ def list_jobs() -> list[dict]:
     return [dict(j) for j in _JOBS.values()]
 
 
+def _discard_update_files(job: dict) -> None:
+    """A cleared update cannot be resumed, so its partial download would only take space."""
+    model_id = job.get("model_id")
+    if job.get("kind") != "update" or model_id in _ACTIVE_MODELS:
+        return
+    # Another update of this model that can still be resumed owns the same files.
+    if any(j.get("kind") == "update" and j.get("model_id") == model_id
+           and j.get("status") in ("interrupted", "error") for j in _JOBS.values()):
+        return
+    model_updates.discard_staging(model_id)
+
+
 def clear_job(job_id: str) -> bool:
     """Remove a terminal job from history. Returns True if removed."""
     job = _JOBS.get(job_id)
@@ -135,6 +147,7 @@ def clear_job(job_id: str) -> bool:
     if job.get("status") not in _TERMINAL_STATUSES:
         raise ConfigError(f"job {job_id} is not terminal (status={job.get('status')})")
     _JOBS.pop(job_id, None)
+    _discard_update_files(job)
     _persist()
     return True
 
@@ -143,7 +156,7 @@ def clear_terminal_jobs() -> int:
     """Drop all done/error/interrupted jobs. Returns count removed."""
     to_drop = [jid for jid, j in _JOBS.items() if j.get("status") in _TERMINAL_STATUSES]
     for jid in to_drop:
-        _JOBS.pop(jid, None)
+        _discard_update_files(_JOBS.pop(jid))
     if to_drop:
         _persist()
     return len(to_drop)
@@ -245,6 +258,14 @@ async def _small_records(job_id: str, part_paths: list[Path]) -> str | None:
     return f"small ZFS records {res.status}: {res.detail}"
 
 
+def _refuse_existing(model_id: str) -> None:
+    """An install writes a fresh entry and record, which would wipe a tuned one."""
+    if (registry.get(model_id) is not None or model_id in swap_config.all_models()
+            or model_id in swap_config.list_disabled_ids()):
+        raise ConfigError(
+            f"{model_id!r} is already installed; pick another name, use Update, or remove it first")
+
+
 async def _do_install(
     job_id: str,
     repo_id: str,
@@ -268,6 +289,7 @@ async def _do_install(
     poll_task: asyncio.Task | None = None
     records_warning: str | None = None
     try:
+        _refuse_existing(model_id)
         part_filenames = hf_client.expand_split(repo_id, filename)
         total_expected = _preflight(repo_id, part_filenames, mmproj_filename)
         _set(job_id, status="queued", bytes_total=total_expected, bytes_done=0)
@@ -315,6 +337,7 @@ async def _do_install(
             cfg = swap_config.xtx_path() if device == "dgpu" else None
             if device == "dgpu" and cfg is None:
                 raise ConfigError("device=dgpu but there is no discrete-card config")
+            _refuse_existing(model_id)  # it may have been added during the download
             bak_path = swap_config.backup(cfg)
             swap_config.add_model(
                 model_id=model_id,
@@ -394,30 +417,145 @@ async def _do_install(
                 pass
 
 
+async def _in_thread(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
+
+
 async def _do_update(job_id: str, model_id: str) -> None:
-    _set(job_id, status="running")
-    try:
+    """Replace the weight files that changed on HF; the llama-swap entry stays as it is.
+
+    New files are downloaded beside the model and verified first, so an error or
+    a cancel before the swap leaves the model untouched.
+    """
+    _set(job_id, status="running", error=None, message="comparing files with Hugging Face")
+    stop: dict[str, str] = {}
+    work: asyncio.Future | None = None
+    poll_task: asyncio.Task | None = None
+    staging = model_updates.staging_dir(model_id)
+
+    def _signal() -> str | None:
+        return stop.get("signal") or _CANCEL_FLAGS.get(job_id)
+
+    def _raise_if_stopped() -> None:
+        signal = _signal()
+        if signal:
+            raise hf_client.DownloadCancelled(signal)
+
+    def _check() -> model_updates.Check:
         record = registry.get(model_id)
         if record is None:
             raise DownloadError(f"unknown model_id: {model_id}")
-        try:
-            remote = hf_client.repo_last_modified(record.repo_id)
-        except DownloadError as exc:
-            raise exc
-        remote_iso = remote.isoformat()
-        if record.hf_last_modified == remote_iso:
-            _set(job_id, status="done", error=None, message="up-to-date")
+        cmds = model_updates.current_cmds()
+        reason = model_updates.blocked_reason(record, cmds)
+        if reason:
+            raise DownloadError(f"cannot update {model_id}: {reason}")
+        result = model_updates.check(record, cmds, hf_client.repo_file_hashes, _raise_if_stopped)
+        if result.status == "skipped":
+            raise DownloadError(f"cannot update {model_id}: {result.detail}")
+        return result
+
+    try:
+        found = await _in_thread(_check)
+        if not found.changed:
+            auto_update.forget(model_id)
+            _set(job_id, status="done", message="up-to-date")
             return
-        await _do_install(
-            job_id=job_id,
-            repo_id=record.repo_id,
-            filename=record.filename,
-            mmproj_filename=record.mmproj,
-            model_id=model_id,
-            ctx_size=record.ctx_size,
-        )
+        last_modified = (await _in_thread(hf_client.repo_last_modified, found.repo_id)).isoformat()
+        total = sum(f.size for f in found.changed)
+        if total > max_install_bytes():
+            raise DownloadError(f"update exceeds cap: {total} > {max_install_bytes()} bytes")
+        _set(job_id, status="queued", bytes_total=total, bytes_done=0, message=found.detail)
+        async with _INSTALL_SEMAPHORE:
+            _raise_if_stopped()
+            _set(job_id, status="running")
+            new_dir = staging / f"new-{found.revision[:12]}"
+            if staging.is_dir():
+                for other in staging.glob("new-*"):
+                    if other != new_dir:
+                        shutil.rmtree(other, ignore_errors=True)
+            free_gb, _ = system.disk_free_gb(settings.models_dir)
+            need = total - _dir_total_bytes(new_dir)
+            if need + _FETCH_HEADROOM_BYTES > free_gb * 1024 ** 3:
+                raise DownloadError(
+                    f"insufficient disk: need {need // 1024**3} GB + "
+                    f"{_FETCH_HEADROOM_BYTES // 1024**3} GB headroom, have {free_gb} GB free")
+            new_dir.mkdir(parents=True, exist_ok=True)
+            poll_task = asyncio.create_task(_poll_dir(job_id, new_dir))
+            staged: dict[Path, Path] = {}
+            for idx, f in enumerate(found.changed, start=1):
+                _set(job_id, message=f"file {idx}/{len(found.changed)}: {f.remote}")
+
+                def _fetch(f=f) -> Path:
+                    path = hf_client.download_file(
+                        found.repo_id, f.remote, new_dir, None, _signal,
+                        revision=found.revision, keep_path=True)
+                    if path.stat().st_size != f.size or model_updates.sha256_file(path, _raise_if_stopped) != f.sha256:
+                        path.unlink()
+                        raise DownloadError(f"{f.remote}: downloaded file does not match its sha256 on HF")
+                    return path
+
+                work = asyncio.ensure_future(_in_thread(_fetch))
+                staged[f.local] = await asyncio.shield(work)
+            work = asyncio.ensure_future(_small_records(job_id, list(staged.values())))
+            records_warning = await asyncio.shield(work)
+            for f in found.changed:
+                if staged[f.local].stat().st_size != f.size:
+                    raise DownloadError(f"{f.remote}: size changed while preparing the file")
+            # No await from here on: a cancel cannot land between the renames.
+            _raise_if_stopped()
+            before = registry.get(model_id)
+            if before is None or model_updates.blocked_reason(before, model_updates.current_cmds()):
+                raise DownloadError("the model's entry changed during the download, nothing was replaced")
+
+            def _commit() -> None:
+                record = registry.get(model_id)
+                record.size_bytes = found.weight_bytes
+                record.hf_last_modified = last_modified
+                registry.upsert(record)
+
+            model_updates.swap_in(model_id, staged, _commit)
+            for f in found.changed:
+                try:
+                    model_updates.remember_hash(f.local, f.sha256)
+                except OSError as exc:
+                    log.warning("hash of %s not stored: %s", f.local, exc)
+            shutil.rmtree(staging, ignore_errors=True)
+        auto_update.forget(model_id)
+        try:
+            from . import background
+            background.invalidate_now()
+        except Exception:
+            pass
+        done = f"{len(found.changed)} file(s) replaced; a loaded model uses them after its next load"
+        _set(job_id, status="done", bytes_done=total,
+             message=f"{done}. {records_warning}" if records_warning else done)
+    except (hf_client.DownloadCancelled, asyncio.CancelledError) as exc:
+        signal = str(exc) or _CANCEL_FLAGS.get(job_id) or "shutdown"
+        stop["signal"] = signal
+        if work is not None and not work.done():
+            # The thread outlives the cancelled task; wait or it writes into a deleted folder.
+            await asyncio.wait({work})
+        if work is not None and not work.cancelled():
+            work.exception()
+        _CANCEL_FLAGS.pop(job_id, None)
+        if signal == "pause":
+            _set(job_id, status="interrupted", error="paused by user", message=None)
+        elif signal == "shutdown":  # this wording makes the next start resume it
+            _set(job_id, status="interrupted", error="swapctl restarted while job was active", message=None)
+        else:
+            shutil.rmtree(staging, ignore_errors=True)
+            _set(job_id, status="error", error="cancelled by user", message=None)
     except Exception as exc:
-        _set(job_id, status="error", error=str(exc) or exc.__class__.__name__)
+        _CANCEL_FLAGS.pop(job_id, None)  # a late pause must not stop the next resume
+        _set(job_id, status="error", message=None,
+             error=(str(exc) or exc.__class__.__name__) + " (the installed model was not changed)")
+    finally:
+        if poll_task is not None:
+            poll_task.cancel()
+            try:
+                await poll_task
+            except asyncio.CancelledError:
+                pass
 
 
 # Disk left free after a whole-repo fetch: models, builds and snapshots share the pool.
@@ -551,6 +689,7 @@ def start_install(
     valid_model_id(model_id)
     if model_id in _ACTIVE_MODELS:
         raise ConfigError(f"model_id {model_id!r} already has an active job")
+    _refuse_existing(model_id)
     _ACTIVE_MODELS.add(model_id)
     params = {
         "repo_id": repo_id,
@@ -621,6 +760,12 @@ def start_update(model_id: str) -> str:
     valid_model_id(model_id)
     if model_id in _ACTIVE_MODELS:
         raise ConfigError(f"model_id {model_id!r} already has an active job")
+    record = registry.get(model_id)
+    if record is None:
+        raise ConfigError(f"unknown model_id: {model_id}")
+    reason = model_updates.blocked_reason(record, model_updates.current_cmds())
+    if reason:
+        raise ConfigError(f"cannot update {model_id}: {reason}")
     _ACTIVE_MODELS.add(model_id)
     job_id = _new_job("update", model_id, params={"model_id": model_id})
     task = asyncio.create_task(_do_update(job_id, model_id))
@@ -634,6 +779,8 @@ def cancel_job(job_id: str) -> bool:
     job = _JOBS.get(job_id)
     if job is None or job.get("status") not in ("running", "queued"):
         return False
+    if _CANCEL_FLAGS.get(job_id) == "cancel":
+        return True  # already stopping; a second cancel would interrupt the cleanup
     _CANCEL_FLAGS[job_id] = "cancel"
     task = _TASKS.get(job_id)
     if task and not task.done():
@@ -646,6 +793,8 @@ def pause_job(job_id: str) -> bool:
     job = _JOBS.get(job_id)
     if job is None or job.get("status") not in ("running", "queued"):
         return False
+    if _CANCEL_FLAGS.get(job_id) == "cancel":
+        return False
     _CANCEL_FLAGS[job_id] = "pause"
     return True
 
@@ -653,6 +802,8 @@ def pause_job(job_id: str) -> bool:
 def remove_model(model_id: str) -> None:
     """Synchronous remove: backup config, drop block, restart, delete files+registry."""
     valid_model_id(model_id)
+    if model_id in _ACTIVE_MODELS:
+        raise ConfigError(f"{model_id!r} has a running or queued download; cancel it first")
     model_dir = safe_child_dir(settings.models_dir, model_id)
     cfg = swap_config.path_for(model_id)
     bak_path = swap_config.backup(cfg)
@@ -668,6 +819,7 @@ def remove_model(model_id: str) -> None:
         raise exc
     if model_dir.exists():
         shutil.rmtree(model_dir, ignore_errors=True)
+    model_updates.discard_staging(model_id)
     registry.delete(model_id)
 
 

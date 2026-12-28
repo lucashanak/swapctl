@@ -586,11 +586,11 @@ function memSlots(url) {
 <div class="flex flex-wrap items-center justify-between gap-2 mb-4 sm:mb-6" x-data="{ batchOpen: false }">
   <h1 class="text-lg sm:text-2xl font-semibold">Models</h1>
   <div class="flex gap-1.5 sm:gap-2">
-    <a href="{{ root_path }}/testing?refresh=1"
+    <button type="button" hx-post="{{ root_path }}/api/auto-update/run-now" hx-swap="none"
        class="text-[10px] sm:text-xs px-2 sm:px-3 py-1 sm:py-1.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"
-       title="Re-check Hugging Face for newer revisions">
+       title="Compare model files with Hugging Face; the result is on the Options page">
       Check updates
-    </a>
+    </button>
     <a href="{{ root_path }}/api/test/export"
        class="text-[10px] sm:text-xs px-2 sm:px-3 py-1 sm:py-1.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">
       Export CSV
@@ -1106,10 +1106,16 @@ function memSlots(url) {
                 </div>
                 {% endif %}
                 {% if m.repo_id %}
+                {% if m.update_blocked %}
+                <div class="text-xs px-3 py-2 rounded bg-slate-900 border border-slate-700 text-slate-400">
+                  {% if m.update_available %}<span class="text-amber-300">New files on HF.</span> {% endif %}No update from here: {{ m.update_blocked }}
+                </div>
+                {% else %}
                 <button hx-post="{{ root_path }}/api/update/{{ m.model_id }}" hx-swap="none" @click="detailOpen = false"
                         class="w-full text-left text-xs px-3 py-2 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-200">
                   Update from HF{% if m.update_available %} <span class="text-amber-300 ml-1">(update available)</span>{% endif %}
                 </button>
+                {% endif %}
                 {% endif %}
                 <div x-data="{ confirmDel: false }">
                   <button type="button" x-show="!confirmDel" @click="confirmDel = true"

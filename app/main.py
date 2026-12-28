@@ -51,6 +51,11 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         log.warning("discrete-card registry bootstrap skipped: %s", exc)
     try:
+        from . import model_updates
+        model_updates.recover()
+    except Exception as exc:
+        log.warning("recovery of interrupted updates skipped: %s", exc)
+    try:
         n = downloader.load_persisted()
         if n:
             log.info("loaded %d persisted job record(s); active jobs marked interrupted", n)
@@ -108,6 +113,8 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         log.warning("snapshot worker failed to start: %s", exc)
     yield
+    from . import auto_update
+    auto_update.stop_scheduler()
 
 
 _UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}

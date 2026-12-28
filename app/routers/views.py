@@ -151,16 +151,17 @@ def _list_installed(check_updates: bool = False, force_refresh: bool = False) ->
                 latest_map = hf_client.bulk_repo_last_modified(repos, force=force_refresh)
             except Exception:
                 latest_map = {}
+        from .. import auto_update, model_updates
+        updates = auto_update.available_updates()
+        cmds = model_updates.current_cmds()
         out: list[dict] = []
         for r in records:
             d = _record_to_dict(r)
             d["loaded"] = d.get("model_id") in loaded
             latest = latest_map.get(r.repo_id) if r.repo_id else None
             d["latest_modified"] = latest.isoformat() if latest else None
-            installed_lm = r.hf_last_modified
-            d["update_available"] = bool(
-                latest and installed_lm and latest.isoformat() > installed_lm
-            )
+            d["update_available"] = r.model_id in updates
+            d["update_blocked"] = model_updates.blocked_reason(r, cmds)
             d["max_ctx"] = _model_max_ctx(r.model_id)
             d["tags"] = _model_tags(r.model_id)
             out.append(d)
@@ -492,7 +493,7 @@ def installed(request: Request, refresh: int = 0):
 
 @router.get("/testing", response_class=HTMLResponse)
 def testing(request: Request, refresh: int = 0) -> HTMLResponse:
-    from .. import background, hf_client, iq3, registry, speedtest, swap_config, system, tester
+    from .. import auto_update, background, iq3, model_updates, registry, speedtest, swap_config, system, tester
     from .api import _list_draft_candidates
 
     snap = background.get_snapshot()
@@ -502,13 +503,7 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
     snap_max_ctx = snap.get("max_ctx") or {}
     snap_tags = snap.get("tags") or {}
 
-    latest_map: dict = {}
     if refresh:
-        repos = [r.repo_id for r in records if r.repo_id]
-        try:
-            latest_map = hf_client.bulk_repo_last_modified(repos, force=True)
-        except Exception:
-            pass
         background.invalidate_now()
 
     try:
@@ -521,15 +516,17 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         blocks = {}
     hidden = {k for k, b in blocks.items() if (b or {}).get("unlisted")}
     helpers = {r.model_id for r in records if _is_helper(r.model_id, r.model_tags, blocks.get(r.model_id))}
+    updates = auto_update.available_updates()
+    try:
+        cmds = model_updates.current_cmds()
+    except Exception:
+        cmds = {}
     models = []
     iqs = iq3.on_full_scale({r.model_id: iq3.current(r.test_results) for r in records})
     for r in records:
         tr = r.test_results or {}
         iq = iqs[r.model_id]
         iq_dur = iq.get("est_dur")
-        latest = latest_map.get(r.repo_id) if r.repo_id else None
-        installed_lm = r.hf_last_modified
-
         current_backend_id = all_backends.get(r.model_id, "")
         speed_runs = speedtest.runs_of(r)
         speed = speed_runs[-1] if speed_runs else None
@@ -577,9 +574,8 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
             "sampling_repeat_penalty": getattr(r, "sampling_repeat_penalty", 1.1),
             "system_prompt": getattr(r, "system_prompt", ""),
             "hf_last_modified": r.hf_last_modified,
-            "update_available": bool(
-                latest and installed_lm and latest.isoformat() > installed_lm
-            ),
+            "update_available": r.model_id in updates,
+            "update_blocked": model_updates.blocked_reason(r, cmds),
             "loaded": r.model_id in loaded,
             "device": "dgpu" if r.model_id in on_xtx else "igpu",
             "unlisted": r.model_id in hidden,
@@ -842,6 +838,7 @@ def options_page(request: Request) -> HTMLResponse:
         {
             "active_tab": "options",
             "auto_update": settings_data,
+            "update_checking": auto_update.checking(),
             "night": nightly.overview(),
             "auto": auto.overview(),
             "models_with_repo_count": len(models_with_repo),

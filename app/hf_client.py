@@ -415,6 +415,21 @@ def list_repo_all_files(repo_id: str, revision: str) -> list[tuple[str, int]]:
     return out
 
 
+def repo_file_hashes(repo_id: str) -> tuple[str, dict[str, tuple[int, str]]]:
+    """(commit, {path: (size, sha256)}) of a repo's main branch. sha256 is ""
+    for small files Hugging Face keeps in plain git."""
+    try:
+        info = _api().repo_info(repo_id=repo_id, files_metadata=True)
+    except Exception as exc:  # hub errors and plain network errors alike
+        raise DownloadError(f"HF repo_info failed: {exc}") from exc
+    out = {}
+    for s in getattr(info, "siblings", []) or []:
+        lfs = getattr(s, "lfs", None)
+        sha = (lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", "")) if lfs else ""
+        out[s.rfilename] = (int(getattr(s, "size", 0) or 0), sha or "")
+    return str(info.sha), out
+
+
 def download_file(
     repo_id: str,
     filename: str,
@@ -570,6 +585,8 @@ def _fetch_part(url: str, headers: dict, part: Path, start: int, end: int,
     for attempt in range(_PART_ATTEMPTS):
         if part.exists() and part.stat().st_size == need:
             return
+        if cancel_check is not None and cancel_check():
+            raise DownloadCancelled(cancel_check())
         tmp = part.with_suffix(".tmp")
         try:
             with requests.get(url, headers={**headers, "Range": f"bytes={start}-{end}"}, stream=True,
@@ -595,7 +612,10 @@ def _fetch_part(url: str, headers: dict, part: Path, start: int, end: int,
             tmp.unlink()
         except OSError:
             pass
-        time.sleep(min(5 + attempt * 3, 60))
+        for _ in range(min(5 + attempt * 3, 60)):
+            if cancel_check is not None and cancel_check():
+                raise DownloadCancelled(cancel_check())
+            time.sleep(1)
     raise DownloadError(f"part {part.name} failed after {_PART_ATTEMPTS} attempts")
 
 

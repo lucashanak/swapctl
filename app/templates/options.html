@@ -190,19 +190,20 @@
   {# ── Auto-update ── #}
   <div class="bg-slate-800 rounded-lg shadow border border-slate-700 p-4 sm:p-6 mb-4">
     <div class="flex items-center justify-between mb-3">
-      <h2 class="text-sm sm:text-base font-semibold">Auto-update models</h2>
+      <h2 class="text-sm sm:text-base font-semibold">Check models for updates</h2>
       <span class="text-[10px] text-slate-500">{{ models_with_repo_count }} models with HF repo</span>
     </div>
     <p class="text-xs text-slate-400 mb-4">
-      Periodically check Hugging Face for new revisions and download them in the background.
-      The current model keeps running until the download completes; then llama-swap restarts to apply.
+      Compares the files each model reads with Hugging Face and reports new ones. Nothing is downloaded
+      until you press Update on the model. An update replaces only the model files: its llama-swap entry
+      and test results stay.
     </p>
 
     <form hx-post="{{ root_path }}/api/auto-update" hx-swap="none" class="space-y-3">
       <label class="flex items-center gap-3 cursor-pointer">
         <input type="checkbox" name="enabled" value="1" {% if auto_update.enabled %}checked{% endif %}
                class="w-4 h-4 rounded accent-emerald-500">
-        <span class="text-sm">Enable auto-update</span>
+        <span class="text-sm">Check regularly</span>
       </label>
 
       <div class="flex flex-wrap items-center gap-3">
@@ -221,24 +222,29 @@
       </div>
     </form>
 
-    {% if auto_update.last_check %}
+    <div id="update-results"{% if update_checking %} hx-get="{{ root_path }}/options" hx-trigger="every 5s" hx-select="#update-results" hx-target="this" hx-swap="outerHTML"{% endif %}>
+    {% if update_checking %}
+    <div class="mt-4 text-xs text-amber-300">Checking. The first check reads every model file and takes several minutes.</div>
+    {% endif %}
+    {% if auto_update.last_run_results %}
     <div class="mt-4 pt-4 border-t border-slate-700">
       <div class="text-[10px] uppercase text-slate-500 mb-1">Last check</div>
-      <div class="text-xs font-mono text-slate-300">{{ auto_update.last_check }}</div>
-      {% if auto_update.last_run_results %}
-      <div class="text-[10px] uppercase text-slate-500 mt-3 mb-1">Last run results</div>
-      <ul class="text-xs font-mono space-y-0.5">
+      <div class="text-xs font-mono text-slate-300">{% if auto_update.last_check %}{{ auto_update.last_check[:16] | replace("T", " ") }} UTC{% else %}not finished{% endif %}</div>
+      <ul class="text-xs mt-3 space-y-1">
         {% for r in auto_update.last_run_results %}
-        <li class="{% if r.status == 'queued' %}text-emerald-300{% else %}text-rose-300{% endif %}">
-          {{ r.model_id }} — {{ r.status }}{% if r.error %}: {{ r.error }}{% endif %}
+        <li><span class="font-mono text-slate-300">{{ r.model_id }}</span>:
+          {% if r.status == 'update' %}<span class="text-amber-300">new files ({{ (r.bytes / 1024**3) | round(1) }} GB to download)</span>{% if r.blocked %}<span class="text-slate-400">, no update from here: {{ r.blocked }}</span>{% endif %}
+          {% elif r.status == 'current' %}<span class="text-emerald-300">up to date</span>
+          {% elif r.status == 'skipped' %}<span class="text-slate-400">not compared: {{ r.detail }}</span>
+          {% elif r.status == 'postponed' %}<span class="text-slate-400">not checked, {{ r.detail }}</span>
+          {% else %}<span class="text-rose-300">{{ r.status }}{% if r.detail or r.error %}: {{ r.detail or r.error }}{% endif %}</span>{% endif %}
+          {% if r.unpaired %}<span class="text-slate-500">(not compared, origin unknown: {{ r.unpaired | join(', ') }})</span>{% endif %}
         </li>
         {% endfor %}
       </ul>
-      {% else %}
-      <div class="text-xs text-slate-500 mt-2">No updates were available.</div>
-      {% endif %}
     </div>
     {% endif %}
+    </div>
   </div>
 </div>
 

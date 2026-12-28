@@ -1344,10 +1344,11 @@ def auto_update_set(request: Request, enabled: str = Form("0"), interval_hours: 
 @router.post("/auto-update/run-now")
 async def auto_update_run(request: Request):
     from .. import auto_update
-    results = await auto_update.run_check_and_queue()
+    # Hashing local files can take minutes, so the page polls for the result.
+    auto_update.start_check()
     if _is_htmx(request):
-        return Response(status_code=204, headers={"HX-Refresh": "true"})
-    return JSONResponse({"results": results})
+        return Response(status_code=204, headers={"HX-Redirect": f"{PREFIX}/options"})
+    return JSONResponse({"checking": True})
 
 
 # ── Power management ──────────────────────────────────────────────────
