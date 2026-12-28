@@ -1,6 +1,8 @@
 """HTMX server-rendered view routes."""
 from __future__ import annotations
 
+import re
+
 from pathlib import Path
 
 from fastapi import APIRouter, Form, Query, Request
@@ -424,6 +426,15 @@ def job_progress(request: Request, job_id: str) -> HTMLResponse:
     )
 
 
+_HELPER = re.compile(r"embed|bge-|rerank|whisper|(^|[-_/])(asr|tts|ocr|xtts)([-_.]|$)", re.I)
+
+
+def _is_helper(model_id: str, tags: list[str] | None, block: dict | None) -> bool:
+    """Not a chat model (embeddings, speech, OCR, images): it has no speed or IQ to compare."""
+    cmd = str((block or {}).get("cmd") or "").split()
+    return "image" in (tags or []) or "--embeddings" in cmd or bool(_HELPER.search(model_id))
+
+
 def _add_effectivity(models: list[dict], speed_fn, iq_fn, duration_fn=None) -> None:
     """Add effectivity = iq*0.7 + speed_pct*0.3.
 
@@ -494,6 +505,12 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
         on_xtx = swap_config.xtx_model_ids()
     except Exception:
         on_xtx = set()
+    try:
+        blocks = swap_config.all_models()
+    except Exception:
+        blocks = {}
+    hidden = {k for k, b in blocks.items() if (b or {}).get("unlisted")}
+    helpers = {r.model_id for r in records if _is_helper(r.model_id, r.model_tags, blocks.get(r.model_id))}
     models = []
     iqs = iq3.on_full_scale({r.model_id: iq3.current(r.test_results) for r in records})
     for r in records:
@@ -555,6 +572,8 @@ def testing(request: Request, refresh: int = 0) -> HTMLResponse:
             ),
             "loaded": r.model_id in loaded,
             "device": "dgpu" if r.model_id in on_xtx else "igpu",
+            "unlisted": r.model_id in hidden,
+            "helper": r.model_id in helpers,
             "speed": speed,
             "speed_runs": speed_runs[-6:][::-1],
             "speed_old": bool(speed) and speedtest.outdated(speed),

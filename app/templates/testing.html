@@ -680,7 +680,10 @@ function memSlots(url) {
     </thead>
     <tbody class="divide-y divide-slate-700/50" x-ref="tbody">
       {% set small_threshold = 3 * 1024 * 1024 * 1024 %}
-      {% set small_count = models | selectattr('size_bytes') | map(attribute='size_bytes') | select('lt', small_threshold) | list | length %}
+      {% set ns = namespace(hidden=0, helper=0, small=0) %}
+      {% for m in models if not m.loaded %}
+        {% if m.helper %}{% set ns.helper = ns.helper + 1 %}{% elif m.unlisted %}{% set ns.hidden = ns.hidden + 1 %}{% elif m.size_bytes and m.size_bytes < small_threshold %}{% set ns.small = ns.small + 1 %}{% endif %}
+      {% endfor %}
       {% for m in models %}
       {% set iq_score = m.intelligence.est if m.intelligence else 0 %}
       {% set eff = m.effectivity or 0 %}
@@ -701,7 +704,7 @@ function memSlots(url) {
           data-iqdur="{{ m.iq_duration or 0 }}"
           data-vram="{{ m.vram_mb or 0 }}"
           data-eff="{{ eff }}"
-          {% if is_small %}class="small-model"{% endif %}
+          {% if not m.loaded and (is_small or m.unlisted or m.helper) %}class="small-model"{% endif %}
           x-data="{ editOpen: false, confirmRemove: false, delOpen: false, detailOpen: false, repoInput: '{{ m.repo_id or '' }}' }">
         <td class="px-2 sm:px-3 py-1.5">
           <div class="font-mono text-[11px] sm:text-xs {% if m.loaded %}text-emerald-300{% endif %} whitespace-nowrap" title="{{ m.model_id }}{% if m.quant %}&#10;quant: {{ m.quant }}{% endif %}">{{ m.model_id }}{% if m.device == 'dgpu' %} <span class="text-[8px] px-1 py-0.5 rounded bg-orange-900/60 text-orange-300 align-middle" title="served by the discrete-card llama-swap">dGPU</span>{% endif %}</div>
@@ -1108,14 +1111,14 @@ function memSlots(url) {
         </td>
       </tr>
       {% endfor %}
-      {% if small_count > 0 %}
+      {% if ns.helper or ns.hidden or ns.small %}
       <tr>
         <td colspan="13" class="px-2 sm:px-3 py-2 bg-slate-900/40">
           <button type="button" @click="showSmall = !showSmall"
                   class="flex items-center gap-2 text-[11px] sm:text-xs text-slate-400 hover:text-slate-200 w-full">
             <svg :class="showSmall && 'rotate-90'" class="w-3 h-3 transition-transform" fill="currentColor" viewBox="0 0 20 20"><path d="M6 4l8 6-8 6V4z"/></svg>
             <span x-text="showSmall ? 'Hide' : 'Show'"></span>
-            <span>{{ small_count }} small model{{ 's' if small_count != 1 else '' }} (&lt; 10 GB)</span>
+            <span title="Not compared here: embeddings, speech, OCR, images; models hidden from apps; models under 3 GB">{% set parts = [] %}{% if ns.helper %}{% set _ = parts.append(ns.helper ~ ' embedding, speech and image') %}{% endif %}{% if ns.hidden %}{% set _ = parts.append(ns.hidden ~ ' hidden') %}{% endif %}{% if ns.small %}{% set _ = parts.append(ns.small ~ ' small') %}{% endif %}{{ parts | join(', ') }}</span>
           </button>
         </td>
       </tr>
