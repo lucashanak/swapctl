@@ -198,3 +198,56 @@ def test_a_model_that_answers_again_counts_as_healthy(env, client):
     assert client.post("/v1/messages", json={"model": "pool"}, headers=h).text == "data: xtx"
     env.held = {}
     assert client.post("/v1/messages", json={"model": "pool"}, headers=h).text == "data: xtx"
+
+
+def limited(monkeypatch, client, room):
+    """llama-swap refuses a model once `room[model]` answers were given; None = no limit."""
+    real = auto_server._send
+
+    async def send(request, model, body):
+        if room.get(model) == 0:
+            client.seen.append(model)
+            return httpx.Response(429, text="Too many requests", request=httpx.Request("POST", "http://up"))
+        return await real(request, model, body)
+    monkeypatch.setattr(auto_server, "_send", send)
+
+
+@pytest.mark.parametrize("name", ["pool", "auto"])
+def test_a_full_card_hands_over_to_the_other_one(env, client, monkeypatch, name):
+    auto.set_settings(primary="split", secondary="pool", third="", pool_first="xtx", pool_second="ig")
+    auto_server.chooser.current, auto_server.chooser.last_used = "pool", 1e12
+    limited(monkeypatch, client, {"xtx": 0})
+    assert client.post("/v1/messages", json={"model": name}).text == "data: ig"
+    assert client.seen == ["xtx", "ig"] and not auto_server.chooser.failed
+    assert auto_server.chooser.active == 0 and not any(auto_server.chooser.per_model.values())
+
+
+@pytest.mark.parametrize("name", ["pool", "auto"])
+def test_waits_when_both_cards_are_full(env, client, monkeypatch, name):
+    auto.set_settings(primary="split", secondary="pool", third="", pool_first="xtx", pool_second="ig")
+    auto_server.chooser.current, auto_server.chooser.last_used = "pool", 1e12
+    room = {"xtx": 0, "ig": 0}
+    limited(monkeypatch, client, room)
+    naps = []
+
+    async def nap(s):
+        naps.append(s)
+        if len(naps) == 3:
+            room["ig"] = None
+    monkeypatch.setattr(auto_server.asyncio, "sleep", nap)
+    assert client.post("/v1/messages", json={"model": name}).text == "data: ig"
+    assert len(naps) == 3 and "split" not in client.seen and auto_server.chooser.active == 0
+    room["ig"] = 0
+    monkeypatch.setattr(auto_server, "FULL_WAIT_S", 2.0)
+    assert client.post("/v1/messages", json={"model": name}).status_code == 429
+
+
+def test_a_full_split_is_waited_for(env, client, monkeypatch):
+    room = {"split": 0}
+    limited(monkeypatch, client, room)
+
+    async def nap(s):
+        room["split"] = None
+    monkeypatch.setattr(auto_server.asyncio, "sleep", nap)
+    assert client.post("/v1/messages", json={"model": "auto"}).text == "data: split"
+    assert client.seen == ["split", "split"] and auto_server.chooser.active == 0

@@ -24,6 +24,8 @@ HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive"
        "proxy-authorization", "proxy-authenticate"}
 LOAD_ERRORS = {500, 502, 503, 504}
 WATCH_S = 3.0
+FULL_WAIT_S = 300.0      # llama-swap refuses more than 10 requests at once for one model (429); wait this long for room
+FULL_STEP_S = 1.0
 
 
 @asynccontextmanager
@@ -137,15 +139,27 @@ async def proxy(request: Request, path: str):
             return error(502, f"{model}: {exc or type(exc).__name__}")
 
     tried: tuple[str, ...] = ()
+    full: tuple[str, ...] = ()   # pool models that refused with "too many requests"
+    waited = 0.0
     while True:
         cid = ""
-        model, why = (auto.POOL, {}) if name == auto.POOL else await run_in_threadpool(chooser.pick, tried)
+        model, why = (auto.POOL, {}) if name == auto.POOL or full else await run_in_threadpool(chooser.pick, tried)
         if model == auto.POOL:
             cid = pool.conversation(request.headers, data)
             model, reason = await run_in_threadpool(chooser.pick_pool, cid, len(raw) // 4, tried)
             why = {auto.POOL: reason}
             if reason.startswith("moved"):
                 log.info("pool: %s -> %s, %s", cid[:8], model, reason)
+        if not model and full and waited < FULL_WAIT_S:
+            await asyncio.sleep(FULL_STEP_S)
+            waited += FULL_STEP_S
+            tried = tuple(m for m in tried if m not in full)
+            full = ()
+            if await request.is_disconnected():
+                return error(499, "the client left")
+            continue
+        if not model and full:
+            return error(429, f"all models of \"{name}\" are full")
         if not model:
             text = "; ".join(f"{m}: {w}" for m, w in why.items()) or "no model is chosen on the Options page"
             return error(503, f"no model for \"{name}\" is available now ({text})")
@@ -158,6 +172,21 @@ async def proxy(request: Request, path: str):
                 raise
             log.warning("auto: %s did not answer: %r", model, exc)
         else:
+            if r.status_code == 429:
+                await r.aclose()
+                chooser.done(model, cid=cid)
+                if cid:          # the pool: the other card takes it, or it waits when both are full
+                    full += (model,)
+                    tried += (model,)
+                    continue
+                # A single model: wait. Another one would push it off the card while it answers.
+                if waited >= FULL_WAIT_S:
+                    return error(429, f"{model} is full")
+                await asyncio.sleep(FULL_STEP_S)
+                waited += FULL_STEP_S
+                if await request.is_disconnected():
+                    return error(499, "the client left")
+                continue
             if r.status_code not in LOAD_ERRORS:
                 chooser.answered(model)
                 log.info("%s -> %s%s", name, model, f" ({cid[:8]})" if cid else "")
