@@ -234,6 +234,6 @@ async def proxy(request: Request, path: str):
                 return _reply(r, model, finish)
             text = (await r.aread())[:300]
             await r.aclose()
-            chooser.done(model, auto.COOLDOWN_S, cid)
+            chooser.done(model, await run_in_threadpool(auto.cooldown, model, text), cid)
             log.warning("auto: %s answered %s: %r", model, r.status_code, text)
         tried += (model,)

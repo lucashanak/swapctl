@@ -151,6 +151,13 @@ def taken() -> dict[str, str]:
     return out | {c: "development window" for c in ("igpu", "dgpu")}
 
 
+def cooldown(model_id: str, text: bytes) -> float:
+    """How long to leave out a model that answered with an error. One that was stopped from
+    outside (a window took its card, somebody unloaded it) is not broken."""
+    stopped = b"model unloaded" in text or b"engine was stopped" in text.lower()
+    return RESTART_S if stopped or _split(device(model_id)) & set(taken()) else COOLDOWN_S
+
+
 def loaded() -> set[str]:
     out = set()
     for ep in {settings.swap_endpoint, settings.swap_xtx_endpoint} - {"", None}:
@@ -320,6 +327,7 @@ class Chooser:
 
     def settle(self, target: str) -> None:
         self.current, self.last_used, self.draining = target, time.monotonic(), 0.0
+        self.failed.pop(target, None)    # asked for by hand: an earlier failure does not count
         if target != POOL:
             self.pool.convs = {k: c for k, c in self.pool.convs.items() if c["active"]}
 

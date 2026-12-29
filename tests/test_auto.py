@@ -329,3 +329,21 @@ def test_return_now_when_it_cannot(env, monkeypatch):
 def test_return_now_endpoint(env, client):
     env.up = {"split"}
     assert client.post("/back").json() == {"busy": False, "text": "split is in use"} == client.get("/back").json()
+
+
+def test_return_now_forgets_an_earlier_failure(env, monkeypatch):
+    import time
+    c = on_pool(env)
+    c.failed["split"] = time.monotonic() + 300
+    monkeypatch.setattr(auto.httpx, "get", lambda url, timeout: httpx.Response(200))
+    c.go_back()
+    assert wait(c).startswith("split is ready") and c.pick()[0] == "split"
+
+
+def test_a_model_stopped_from_outside_is_not_broken(env, monkeypatch):
+    monkeypatch.setattr(auto, "taken", lambda: {})
+    assert auto.cooldown("split", b"unspecific error: matrix: model unloaded") == auto.RESTART_S
+    assert auto.cooldown("split", b"The engine was stopped. Retry the request.") == auto.RESTART_S
+    assert auto.cooldown("split", b"upstream command exited prematurely") == auto.COOLDOWN_S
+    monkeypatch.setattr(auto, "taken", lambda: {"dgpu": "development window x"})
+    assert auto.cooldown("split", b"upstream command exited prematurely") == auto.RESTART_S
