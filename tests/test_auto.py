@@ -251,3 +251,22 @@ def test_a_full_split_is_waited_for(env, client, monkeypatch):
     monkeypatch.setattr(auto_server.asyncio, "sleep", nap)
     assert client.post("/v1/messages", json={"model": "auto"}).text == "data: split"
     assert client.seen == ["split", "split"] and auto_server.chooser.active == 0
+
+
+def test_the_list_says_who_sees_images(env, client, monkeypatch):
+    auto.set_settings(primary="split", secondary="pool", third="", pool_first="xtx", pool_second="ig")
+    listed = [{"id": "split", "architecture": {"input_modalities": ["text", "image"]}},
+              {"id": "ig", "architecture": {"input_modalities": ["text", "image"]}}, {"id": "xtx/xtx"}]
+    auto_server.app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"object": "list", "data": listed})))
+    cmds = {"xtx": {"cmd": "serve.sh --mmproj /m/p.gguf"}}
+    monkeypatch.setattr(auto, "models", lambda: {m: cmds.get(m, {}) for m in CARDS})
+
+    def seen():
+        d = client.get("/v1/models").json()["data"]
+        return {x["id"]: x["capabilities"]["vision"] for x in d[:2]}
+    assert seen() == {"auto": True, "pool": True}
+    listed[0] = {"id": "split"}
+    assert seen() == {"auto": False, "pool": True}
+    cmds.clear()
+    assert seen() == {"auto": False, "pool": False}

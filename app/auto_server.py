@@ -44,13 +44,37 @@ def error(status: int, message: str) -> JSONResponse:
                         status_code=status)
 
 
+def _members(name: str, s: dict) -> set[str]:
+    """The real models that may answer for "auto" or "pool"."""
+    picked = {s[k] for k in auto.SLOTS} if name == auto.NAME else {auto.POOL}
+    if auto.POOL in picked:
+        picked |= {s["pool_first"], s["pool_second"]}
+    return picked - {"", auto.POOL}
+
+
+def _sees_images(model: str, entries: dict) -> bool:
+    """llama-swap says it for its own models; one on the peer shows it by its --mmproj."""
+    if "image" in ((entries.get(model) or {}).get("architecture") or {}).get("input_modalities", []):
+        return True
+    return "--mmproj" in str((auto.models().get(model) or {}).get("cmd") or "").split()
+
+
 @app.get("/v1/models")
 async def list_models(request: Request):
     r = await request.app.state.http.get(settings.swap_endpoint.rstrip("/") + "/v1/models")
     data = r.json()
     s = auto.get_settings()
+    entries = {str(x.get("id")): x for x in data.get("data") or []}
     names = [auto.NAME] * any(s[k] for k in auto.SLOTS) + [auto.POOL] * bool(s["pool_first"] or s["pool_second"])
-    data["data"] = [{"id": n, "object": "model", "created": 0, "owned_by": "swapctl"} for n in names] + (data.get("data") or [])
+    own = []
+    for n in names:
+        sees = all(_sees_images(m, entries) for m in _members(n, s))
+        own.append({"id": n, "object": "model", "created": 0, "owned_by": "swapctl",
+                    "architecture": {"input_modalities": ["text", "image"] if sees else ["text"],
+                                     "modality": "text+image->text" if sees else "text->text",
+                                     "output_modalities": ["text"]},
+                    "capabilities": {"vision": sees}})
+    data["data"] = own + (data.get("data") or [])
     return data
 
 
