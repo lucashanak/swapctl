@@ -270,3 +270,62 @@ def test_the_list_says_who_sees_images(env, client, monkeypatch):
     assert seen() == {"auto": False, "pool": True}
     cmds.clear()
     assert seen() == {"auto": False, "pool": False}
+
+
+def on_pool(env, busy=0):
+    auto.set_settings(primary="split", secondary="pool", third="", pool_first="xtx", pool_second="ig", back_minutes=1)
+    c = auto.Chooser()
+    env.held = {"igpu": "w"}
+    assert c.pick()[0] == "pool" and c.pick_pool("a", 100)[0] == "xtx"
+    env.held, env.up = {}, {"xtx"}
+    if not busy:
+        c.done("xtx", cid="a")
+    return c
+
+
+def test_back_after_the_chosen_pause(env):
+    c = on_pool(env)
+    assert c.choose(now=c.last_used + 50)[0] == "pool"
+    assert c.choose(now=c.last_used + 61)[0] == "split"
+
+
+def wait(c):
+    import time
+    for _ in range(100):
+        if not c.back["busy"]:
+            return c.back["text"]
+        time.sleep(0.05)
+    raise AssertionError(c.back)
+
+
+def test_return_now_lets_answers_finish(env, monkeypatch):
+    import time
+    c = on_pool(env, busy=1)
+    got = []
+    monkeypatch.setattr(auto.httpx, "get", lambda url, timeout: got.append(url) or httpx.Response(200))
+    assert c.go_back()["busy"] and c.go_back()["busy"]
+    time.sleep(0.2)
+    assert c.returning == "split" and not env.unloaded and not got
+    c.done("xtx", cid="a")
+    assert wait(c).startswith("split is ready") and env.unloaded == ["xtx"] and got == ["http://up/upstream/split/v1/models"]
+    assert c.active == 0 and not c.returning and c.pick()[0] == "split"   # the agent does not pull it back to the pool
+
+
+def test_return_now_when_it_cannot(env, monkeypatch):
+    c = on_pool(env, busy=1)
+    env.held = {"igpu": "a test is running"}
+    assert "a test is running" in c.go_back()["text"] and not c.back["busy"]
+    env.held = {}
+    monkeypatch.setattr(auto, "BACK_WAIT_S", 0)
+    c.go_back()
+    assert wait(c).startswith("gave up") and c.pick()[0] == "pool" and not env.unloaded
+    c = on_pool(env)
+    monkeypatch.setattr(auto, "BACK_WAIT_S", 180)
+    monkeypatch.setattr(auto.httpx, "get", lambda url, timeout: httpx.Response(500))
+    c.go_back()
+    assert "could not be loaded" in wait(c) and c.active == 0 and c.choose()[0] == "pool"
+
+
+def test_return_now_endpoint(env, client):
+    env.up = {"split"}
+    assert client.post("/back").json() == {"busy": False, "text": "split is in use"} == client.get("/back").json()

@@ -1,6 +1,7 @@
 """JSON + HTMX partial API endpoints."""
 from __future__ import annotations
 
+import html
 from pathlib import Path
 
 from fastapi import APIRouter, Form, HTTPException, Request
@@ -1248,7 +1249,7 @@ def auto_set(
     primary: str = Form(""),
     secondary: str = Form(""),
     third: str = Form(""),
-    back_minutes: int = Form(5),
+    back_minutes: int = Form(1),
 ):
     """The virtual model "auto" (Options): its real models in order of preference."""
     from .. import auto
@@ -1260,6 +1261,20 @@ def auto_set(
     if _is_htmx(request):
         return Response(status_code=204, headers={"HX-Refresh": "true"})
     return JSONResponse(s)
+
+
+@router.get("/auto/back", response_class=HTMLResponse)
+@router.post("/auto/back", response_class=HTMLResponse)
+def auto_back(request: Request):
+    """Send "auto" to its best free model now, without a pause (POST); how that goes (GET)."""
+    import httpx
+
+    try:
+        d = httpx.request(request.method, f"http://127.0.0.1:{settings.auto_port}/back", timeout=30.0).json()
+    except (httpx.HTTPError, ValueError):
+        d = {"busy": False, "text": "the auto service does not answer"}
+    poll = f' hx-get="{PREFIX}/api/auto/back" hx-trigger="load delay:1s" hx-swap="outerHTML"' if d["busy"] else ""
+    return HTMLResponse(f'<span class="text-slate-300"{poll}>{html.escape(d["text"])}</span>')
 
 
 @router.post("/pool")

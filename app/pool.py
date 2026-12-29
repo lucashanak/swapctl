@@ -118,9 +118,9 @@ class Pool:
         self.seen[model][n] = ((old * w + math.log(ratio)) / (w + 1), w + 1, now)
         return ratio
 
-    def warm(self, now: float) -> bool:
+    def warm(self, now: float, pause: float = 300) -> bool:
         """Whether agents are at work here; "auto" then leaves the cards to them."""
-        return any(c["active"] or now - c["used"] < 300 for c in self.convs.values())
+        return any(c["active"] or now - c["used"] < pause for c in self.convs.values())
 
     def choose(self, cid: str, tokens: int, free: list[str], up: set[str], now: float) -> tuple[str, str]:
         """`free`: usable models in order of preference. -> (model, reason)"""

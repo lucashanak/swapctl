@@ -7,6 +7,7 @@ its own service (app.auto_server); this module holds the settings and the decisi
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -17,16 +18,18 @@ import httpx
 from . import SwapctlError, gpus, nightly, swap_config
 from .config import settings
 
+log = logging.getLogger("uvicorn.error")
 SETTINGS_FILE = Path("/var/lib/swapctl/auto.json")
 STATE_FILE = Path("/run/swapctl-auto.json")      # written by the service, shown on the Options page
 TESTS_FILE = Path("/run/swapctl-tests.json")     # written by the tester: {"pid", "cards", "manual"}
 WINDOW_FILE = Path("/run/gpu-window")            # "<igpu|dgpu|both|none> <pid> <name>", by the holder of the GPU lock
 NAME = "auto"
 SLOTS = ("primary", "secondary", "third")
-DEFAULTS = {"primary": "", "secondary": "", "third": "", "back_minutes": 5, "pool_first": "", "pool_second": ""}
+DEFAULTS = {"primary": "", "secondary": "", "third": "", "back_minutes": 1, "pool_first": "", "pool_second": ""}
 POOL = "pool"                                   # see app.pool; may stand in a slot like a real model
 BUSY_PERCENT = 20
 COOLDOWN_S = 300                                 # a model that failed to load is left out this long
+BACK_WAIT_S = 180                                # "return now" waits this long for running answers
 RESTART_S = 20                                   # its llama-swap did not answer, probably a restart
 
 
@@ -183,6 +186,8 @@ class Chooser:
         self.last_used = 0.0
         self.active = 0
         self.failed: dict[str, float] = {}
+        self.returning = ""              # "return now": requests for "auto" wait for this model
+        self.back = {"busy": False, "text": ""}
         self.lock = threading.Lock()
 
     def choose(self, now: float | None = None, skip: tuple[str, ...] = ()) -> tuple[str, dict[str, str]]:
@@ -190,7 +195,7 @@ class Chooser:
         now = time.monotonic() if now is None else now
         s = get_settings()
         order = [s[k] for k in SLOTS if s[k] and (s[k] in models() or s[k] == POOL)]
-        agents = self.pool.warm(now) or now < self.draining
+        agents = self.pool.warm(now, s["back_minutes"] * 60) or now < self.draining
         held, why, free, cooling = taken(), {}, [], []
         for m in order:
             hit = None if m == POOL else next((held[c] for c in sorted(_split(device(m))) if c in held), None)
@@ -266,6 +271,7 @@ class Chooser:
             m, why = self.pool.choose(cid, tokens, quiet or free[:1], up, now)
             self.make_room(m)
             self.pool.start(cid, m, tokens, now)
+            self.draining = 0.0          # from here on the conversation itself keeps the split away
             self.cold = {x for x in self.cold if x != m} | ({m} - up)
             self.active += 1
             self.per_model[m] = self.per_model.get(m, 0) + 1
@@ -285,7 +291,84 @@ class Chooser:
                 if device(m) == "dgpu":
                     speedtest._unload(endpoint(m), m)
 
+    # ---- "return now" on the Options page
+    def go_back(self) -> dict:
+        """Leave the model in use for the best one that is free, without waiting for a pause."""
+        with self.lock:
+            if self.back["busy"]:
+                return self.back
+            s, now, held, why = get_settings(), time.monotonic(), taken(), ""
+            target = ""
+            for m in (s[k] for k in SLOTS if s[k] and (s[k] in models() or s[k] == POOL)):
+                hit = next((held[c] for c in sorted(_split(device(m))) if c in held), "") if m != POOL else ""
+                if not hit and (m != POOL or self.members(held, now)):
+                    target = m
+                    break
+                why = why or f"{m} is not available now ({hit or 'cards are taken'})"
+            if not target:
+                self.back = {"busy": False, "text": why or "no model is chosen"}
+            elif target == POOL or target in loaded():
+                # Nothing to load: the next request goes there.
+                if target != self.current:
+                    self.settle(target)
+                self.back = {"busy": False, "text": f"{target} is in use" + (f"; {why}" if why else "")}
+            else:
+                self.returning = target
+                self.back = {"busy": True, "text": f"waiting for running answers, then {target}"}
+                threading.Thread(target=self._go_back, args=(target,), daemon=True).start()
+            return self.back
+
+    def settle(self, target: str) -> None:
+        self.current, self.last_used, self.draining = target, time.monotonic(), 0.0
+        if target != POOL:
+            self.pool.convs = {k: c for k, c in self.pool.convs.items() if c["active"]}
+
+    def _quiet(self, target: str) -> bool:
+        if self.active:
+            return False
+        others = {c for m in loaded() if m != target for c in _split(device(m))} & _split(device(target))
+        return not others or not others & computing()
+
+    def _go_back(self, target: str) -> None:
+        text, began = f"{target} could not be loaded", time.monotonic()
+        try:
+            while True:
+                if time.monotonic() - began > BACK_WAIT_S:
+                    text = f"gave up: answers were still running after {BACK_WAIT_S} s"
+                    return
+                if self._quiet(target):
+                    with self.lock:
+                        if any(c in taken() for c in _split(device(target))):
+                            text = f"{target} is not available any more, its card was taken"
+                            return
+                        if not self.active:
+                            self.make_room(target)
+                            self.settle(target)
+                            self.active += 1
+                            self.per_model[target] = self.per_model.get(target, 0) + 1
+                            self.save(target, {})
+                            break
+                time.sleep(0.5)
+            self.returning = ""          # waiting requests now queue on the target
+            self.back = {"busy": True, "text": f"loading {target}"}
+            t, ok = time.monotonic(), False
+            try:
+                ok = httpx.get(f"{endpoint(target)}/upstream/{target}/v1/models", timeout=300.0).status_code == 200
+            except httpx.HTTPError as exc:
+                log.warning("auto: return to %s: %r", target, exc)
+            self.done(target, 0 if ok else COOLDOWN_S)
+            if ok:
+                text = f"{target} is ready, loaded in {time.monotonic() - t:.0f} s"
+        except Exception:
+            log.exception("auto: return to %s failed", target)
+        finally:
+            self.returning = ""
+            self.back = {"busy": False, "text": text}
+            log.info("auto: return now: %s", text)
+
     def pick(self, skip: tuple[str, ...] = ()) -> tuple[str, dict[str, str]]:
+        while self.returning:
+            time.sleep(0.5)
         with self.lock:
             m, why = self.choose(skip=skip)
             if m == POOL:

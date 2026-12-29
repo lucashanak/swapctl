@@ -83,6 +83,15 @@ async def health():
     return {"status": "ok"}
 
 
+@app.get("/back")
+@app.post("/back")
+async def back(request: Request):
+    """For the Options page: go to the best free model now (POST), how that goes (GET)."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1", "testclient"):
+        return error(403, "only from this machine")
+    return await run_in_threadpool(chooser.go_back) if request.method == "POST" else chooser.back
+
+
 async def _send(request: Request, model: str, body: bytes) -> httpx.Response:
     http = request.app.state.http
     headers = [(k, v) for k, v in request.headers.items() if k.lower() not in HOP]
