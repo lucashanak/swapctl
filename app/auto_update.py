@@ -76,11 +76,16 @@ def available_updates() -> set[str]:
 
 
 def _stop_for_tests() -> None:
-    from . import model_updates, tester
+    """Raise when reading model files would disturb a test or a GPU window."""
+    from . import auto, model_updates, tester
     if _STOPPING.is_set():
         raise model_updates.Postponed("swapctl is stopping")
     if any(j.get("status") == "running" for group in tester.active_jobs() for j in group):
         raise model_updates.Postponed("a test is running")
+    unplugged = auto.missing()
+    held = [why for card, why in auto.taken().items() if why != unplugged.get(card)]
+    if held:
+        raise model_updates.Postponed(f"{held[0]} is running" if "window" in held[0] else held[0])
 
 
 def check_updates() -> list[dict]:

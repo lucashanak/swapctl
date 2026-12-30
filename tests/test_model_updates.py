@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import threading
 import time
 from dataclasses import replace
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from app import (ConfigError, DownloadError, auto_update, background, downloader, hf_client,
+from app import (ConfigError, DownloadError, auto, auto_update, background, downloader, hf_client,
                  model_updates, registry, swap_config, system, tester)
 
 REV = "a" * 40
@@ -95,6 +96,10 @@ def w(tmp_path, monkeypatch):
     monkeypatch.setattr(auto_update, "_STOPPING", threading.Event())
     monkeypatch.setattr(system, "disk_free_gb", lambda p: (1000, 2000))
     monkeypatch.setattr(tester, "active_jobs", lambda: ([], []))
+    monkeypatch.setattr(auto, "WINDOW_FILE", tmp_path / "gpu-window")
+    monkeypatch.setattr(auto, "TESTS_FILE", tmp_path / "tests.json")
+    monkeypatch.setattr(auto.nightly, "lock_taken", lambda p: False)
+    monkeypatch.setattr(auto, "missing", lambda: {})
     monkeypatch.setattr(background, "invalidate_now", lambda: None)
     monkeypatch.setattr(hf_client, "repo_file_hashes", world.hashes)
     monkeypatch.setattr(hf_client, "download_file", world.download)
@@ -649,3 +654,37 @@ def test_cancel_ends_the_retries_of_a_failing_part(tmp_path, monkeypatch):
     with pytest.raises(hf_client.DownloadCancelled):
         hf_client._fetch_part("u", {}, tmp_path / "p", 0, 9, lambda: "cancel" if calls else None)
     assert len(calls) == 1 and time.monotonic() - t0 < 1
+
+
+def _check_status(w):
+    w.hf["org/repo"]["m.gguf"] = b"OLD WEIGHTS"  # same size, so only the hash can tell
+    return asyncio.run(auto_update.run_check())[0]
+
+
+@pytest.mark.parametrize("window", ["both", "igpu", "dgpu", None])
+def test_gpu_window_postpones_hashing(w, monkeypatch, window):
+    plain(w)
+    monkeypatch.setattr(auto.nightly, "lock_taken", lambda p: True)
+    if window:
+        auto.WINDOW_FILE.write_text(f"{window} {os.getpid()} m5flash-tune10")
+    monkeypatch.setattr(model_updates, "sha256_file", lambda *a: pytest.fail("hashed during a window"))
+    row = _check_status(w)
+    assert row["status"] == "postponed" and "window" in row["detail"]
+    assert auto_update.get_settings()["last_check"] is None
+
+
+def test_window_that_starts_while_hashing_stops_it(w, monkeypatch):
+    plain(w)
+    def hashing(path, stop):
+        monkeypatch.setattr(auto.nightly, "lock_taken", lambda p: True)
+        stop()
+        pytest.fail("went on hashing")
+    monkeypatch.setattr(model_updates, "sha256_file", hashing)
+    assert _check_status(w)["status"] == "postponed"
+
+
+def test_ended_window_and_unplugged_card_do_not_postpone(w, monkeypatch):
+    plain(w)
+    auto.WINDOW_FILE.write_text(f"both {os.getpid()} left-behind")  # the lock is free
+    monkeypatch.setattr(auto, "missing", lambda: {"dgpu": "the discrete GPU is not connected"})
+    assert _check_status(w)["status"] == "update"
